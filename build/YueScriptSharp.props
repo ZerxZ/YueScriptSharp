@@ -1,0 +1,22 @@
+<Project>
+  <PropertyGroup>
+    <!-- Default to snake_case for exported C# members unless overridden in the consuming project -->
+    <YueSnakeCaseByDefault Condition="'$(YueSnakeCaseByDefault)' == ''">true</YueSnakeCaseByDefault>
+  </PropertyGroup>
+
+  <ItemGroup>
+    <!-- Expose YueSnakeCaseByDefault to Roslyn AnalyzerConfigOptionsProvider.GlobalOptions -->
+    <CompilerVisibleProperty Include="YueSnakeCaseByDefault" />
+  </ItemGroup>
+
+  <!-- Automatically copy native yuescript_capi binaries from runtimes/<rid>/native/ when present -->
+  <ItemGroup>
+    <None Include="$(MSBuildThisFileDirectory)..\runtimes\**\native\*.*"
+          Condition="Exists('$(MSBuildThisFileDirectory)..\runtimes')">
+      <Link>runtimes\%(RecursiveDir)%(Filename)%(Extension)</Link>
+      <CopyToOutputDirectory>PreserveNewest</CopyToOutputDirectory>
+      <Pack>true</Pack>
+      <PackagePath>runtimes\%(RecursiveDir)%(Filename)%(Extension)</PackagePath>
+    </None>
+  </ItemGroup>
+</Project>

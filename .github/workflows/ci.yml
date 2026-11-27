@@ -1,0 +1,81 @@
+name: CI (.NET 8 & .NET 10)
+
+on:
+  push:
+    branches: [ main, master ]
+  pull_request:
+
+jobs:
+  build-and-test:
+    name: Build & Test (${{ matrix.rid }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: windows-latest
+            rid: win-x64
+            plat: windows
+            arch: x64
+            binary: yuescript_capi.dll
+          - os: ubuntu-24.04
+            rid: linux-x64
+            plat: linux
+            arch: x86_64
+            binary: libyuescript_capi.so
+          - os: macos-15
+            rid: osx-arm64
+            plat: macosx
+            arch: arm64
+            binary: libyuescript_capi.dylib
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Check if staged native library exists
+        id: native_check
+        shell: bash
+        run: |
+          if [ -f "runtimes/${{ matrix.rid }}/native/${{ matrix.binary }}" ]; then
+            echo "exists=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "exists=false" >> "$GITHUB_OUTPUT"
+          fi
+          PINNED_SHA=$(grep '^commit=' native/YUESCRIPT_UPSTREAM_VERSION | cut -d'=' -f2- | tr -d '\r\n' || echo "main")
+          echo "upstream_sha=${PINNED_SHA}" >> "$GITHUB_OUTPUT"
+
+      - name: Checkout pinned IppClub/YueScript (if native binary not yet staged)
+        if: steps.native_check.outputs.exists != 'true'
+        uses: actions/checkout@v4
+        with:
+          repository: IppClub/YueScript
+          ref: ${{ steps.native_check.outputs.upstream_sha }}
+          path: native/third_party/YueScript
+          fetch-depth: 1
+
+      - name: Setup xmake (if native binary not yet staged)
+        if: steps.native_check.outputs.exists != 'true'
+        uses: xmake-io/github-action-setup-xmake@v1
+
+      - name: Build native yuescript_capi (if not yet staged)
+        if: steps.native_check.outputs.exists != 'true'
+        run: |
+          xmake f -c -p ${{ matrix.plat }} -a ${{ matrix.arch }} -m release --yuescript_dir=native/third_party/YueScript -y
+          xmake
+
+      - name: Setup .NET 8.0 and 10.0
+        uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: |
+            8.0.x
+            10.0.x
+
+      - name: Restore dependencies
+        run: dotnet restore YueScriptSharp.sln
+
+      - name: Build solution
+        run: dotnet build YueScriptSharp.sln --no-restore -c Release
+
+      - name: Run xUnit tests (net8.0 & net10.0)
+        run: dotnet test YueScriptSharp.sln --no-build -c Release --verbosity minimal

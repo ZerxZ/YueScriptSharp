@@ -1,0 +1,70 @@
+
+Microsoft Visual Studio Solution File, Format Version 12.00
+# Visual Studio Version 17
+VisualStudioVersion = 17.10.35027.167
+MinimumVisualStudioVersion = 10.0.40219.1
+Project("{2150E333-8FDC-42A3-9474-1A3956D46DE8}") = "src", "src", "{8B8D9B5A-0E10-4D31-B0D4-2A69A61D0001}"
+EndProject
+Project("{2150E333-8FDC-42A3-9474-1A3956D46DE8}") = "tests", "tests", "{8B8D9B5A-0E10-4D31-B0D4-2A69A61D0002}"
+EndProject
+Project("{2150E333-8FDC-42A3-9474-1A3956D46DE8}") = "benchmarks", "benchmarks", "{8B8D9B5A-0E10-4D31-B0D4-2A69A61D0003}"
+EndProject
+Project("{FAE04EC0-301F-11D3-BF4B-00C04F79EFBC}") = "YueScriptSharp.Native", "src\YueScriptSharp.Native\YueScriptSharp.Native.csproj", "{A1000001-5D12-4F8B-9E31-111111111101}"
+EndProject
+Project("{FAE04EC0-301F-11D3-BF4B-00C04F79EFBC}") = "YueScriptSharp", "src\YueScriptSharp\YueScriptSharp.csproj", "{A1000002-5D12-4F8B-9E31-111111111102}"
+EndProject
+Project("{FAE04EC0-301F-11D3-BF4B-00C04F79EFBC}") = "YueScriptSharp.Generators", "src\YueScriptSharp.Generators\YueScriptSharp.Generators.csproj", "{A1000003-5D12-4F8B-9E31-111111111103}"
+EndProject
+Project("{FAE04EC0-301F-11D3-BF4B-00C04F79EFBC}") = "YueScriptSharp.NLua", "src\YueScriptSharp.NLua\YueScriptSharp.NLua.csproj", "{A1000004-5D12-4F8B-9E31-111111111104}"
+EndProject
+Project("{FAE04EC0-301F-11D3-BF4B-00C04F79EFBC}") = "YueScriptSharp.Cli", "src\YueScriptSharp.Cli\YueScriptSharp.Cli.csproj", "{A1000006-5D12-4F8B-9E31-111111111106}"
+EndProject
+Project("{FAE04EC0-301F-11D3-BF4B-00C04F79EFBC}") = "YueScriptSharp.Tests", "tests\YueScriptSharp.Tests\YueScriptSharp.Tests.csproj", "{A1000005-5D12-4F8B-9E31-111111111105}"
+EndProject
+Project("{FAE04EC0-301F-11D3-BF4B-00C04F79EFBC}") = "YueScriptSharp.Benchmarks", "benchmarks\YueScriptSharp.Benchmarks\YueScriptSharp.Benchmarks.csproj", "{A1000007-5D12-4F8B-9E31-111111111107}"
+EndProject
+Global
+	GlobalSection(SolutionConfigurationPlatforms) = preSolution
+		Debug|Any CPU = Debug|Any CPU
+		Release|Any CPU = Release|Any CPU
+	EndGlobalSection
+	GlobalSection(ProjectConfigurationPlatforms) = postSolution
+		{A1000001-5D12-4F8B-9E31-111111111101}.Debug|Any CPU.ActiveCfg = Debug|Any CPU
+		{A1000001-5D12-4F8B-9E31-111111111101}.Debug|Any CPU.Build.0 = Debug|Any CPU
+		{A1000001-5D12-4F8B-9E31-111111111101}.Release|Any CPU.ActiveCfg = Release|Any CPU
+		{A1000001-5D12-4F8B-9E31-111111111101}.Release|Any CPU.Build.0 = Release|Any CPU
+		{A1000002-5D12-4F8B-9E31-111111111102}.Debug|Any CPU.ActiveCfg = Debug|Any CPU
+		{A1000002-5D12-4F8B-9E31-111111111102}.Debug|Any CPU.Build.0 = Debug|Any CPU
+		{A1000002-5D12-4F8B-9E31-111111111102}.Release|Any CPU.ActiveCfg = Release|Any CPU
+		{A1000002-5D12-4F8B-9E31-111111111102}.Release|Any CPU.Build.0 = Release|Any CPU
+		{A1000003-5D12-4F8B-9E31-111111111103}.Debug|Any CPU.ActiveCfg = Debug|Any CPU
+		{A1000003-5D12-4F8B-9E31-111111111103}.Debug|Any CPU.Build.0 = Debug|Any CPU
+		{A1000003-5D12-4F8B-9E31-111111111103}.Release|Any CPU.ActiveCfg = Release|Any CPU
+		{A1000003-5D12-4F8B-9E31-111111111103}.Release|Any CPU.Build.0 = Release|Any CPU
+		{A1000004-5D12-4F8B-9E31-111111111104}.Debug|Any CPU.ActiveCfg = Debug|Any CPU
+		{A1000004-5D12-4F8B-9E31-111111111104}.Debug|Any CPU.Build.0 = Debug|Any CPU
+		{A1000004-5D12-4F8B-9E31-111111111104}.Release|Any CPU.ActiveCfg = Release|Any CPU
+		{A1000004-5D12-4F8B-9E31-111111111104}.Release|Any CPU.Build.0 = Release|Any CPU
+		{A1000006-5D12-4F8B-9E31-111111111106}.Debug|Any CPU.ActiveCfg = Debug|Any CPU
+		{A1000006-5D12-4F8B-9E31-111111111106}.Debug|Any CPU.Build.0 = Debug|Any CPU
+		{A1000006-5D12-4F8B-9E31-111111111106}.Release|Any CPU.ActiveCfg = Release|Any CPU
+		{A1000006-5D12-4F8B-9E31-111111111106}.Release|Any CPU.Build.0 = Release|Any CPU
+		{A1000005-5D12-4F8B-9E31-111111111105}.Debug|Any CPU.ActiveCfg = Debug|Any CPU
+		{A1000005-5D12-4F8B-9E31-111111111105}.Debug|Any CPU.Build.0 = Debug|Any CPU
+		{A1000005-5D12-4F8B-9E31-111111111105}.Release|Any CPU.ActiveCfg = Release|Any CPU
+		{A1000005-5D12-4F8B-9E31-111111111105}.Release|Any CPU.Build.0 = Release|Any CPU
+		{A1000007-5D12-4F8B-9E31-111111111107}.Debug|Any CPU.ActiveCfg = Debug|Any CPU
+		{A1000007-5D12-4F8B-9E31-111111111107}.Debug|Any CPU.Build.0 = Debug|Any CPU
+		{A1000007-5D12-4F8B-9E31-111111111107}.Release|Any CPU.ActiveCfg = Release|Any CPU
+		{A1000007-5D12-4F8B-9E31-111111111107}.Release|Any CPU.Build.0 = Release|Any CPU
+	EndGlobalSection
+	GlobalSection(NestedProjects) = preSolution
+		{A1000001-5D12-4F8B-9E31-111111111101} = {8B8D9B5A-0E10-4D31-B0D4-2A69A61D0001}
+		{A1000002-5D12-4F8B-9E31-111111111102} = {8B8D9B5A-0E10-4D31-B0D4-2A69A61D0001}
+		{A1000003-5D12-4F8B-9E31-111111111103} = {8B8D9B5A-0E10-4D31-B0D4-2A69A61D0001}
+		{A1000004-5D12-4F8B-9E31-111111111104} = {8B8D9B5A-0E10-4D31-B0D4-2A69A61D0001}
+		{A1000006-5D12-4F8B-9E31-111111111106} = {8B8D9B5A-0E10-4D31-B0D4-2A69A61D0001}
+		{A1000005-5D12-4F8B-9E31-111111111105} = {8B8D9B5A-0E10-4D31-B0D4-2A69A61D0002}
+		{A1000007-5D12-4F8B-9E31-111111111107} = {8B8D9B5A-0E10-4D31-B0D4-2A69A61D0003}
+	EndGlobalSection
+EndGlobal

@@ -1,0 +1,16 @@
+bin/
+obj/
+/packages/
+riderModule.iml
+/_ReSharper.Caches/
+.xmake/
+build/windows/
+build/linux/
+build/macosx/
+build/.deps/
+build/.objs/
+.idea/
+.vs/
+*.user
+.external/
+BenchmarkDotNet.Artifacts/

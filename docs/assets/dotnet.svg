@@ -1,0 +1,9 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 128 128" width="128" height="128" role="img" aria-label=".NET">
+  <rect width="128" height="128" rx="22" fill="#512BD4"/>
+  <g fill="#FFFFFF">
+    <circle cx="23" cy="79" r="5.5"/>
+    <path d="M35.5 84.5V43.5h6.8l18.3 29.8c.9 1.5 1.7 3 2.3 4.4h.2c-.2-2.2-.3-4.7-.3-7.6V43.5h5.8v41h-6.4L44.1 55.2c-.9-1.4-1.7-2.9-2.4-4.5h-.2c.2 2 .3 4.5.3 7.7v26.1h-6.3z"/>
+    <path d="M97.4 84.5H76.1v-41h20.4v5.3H82.2v12.1h13.2v5.3H82.2v13h15.2v5.3z"/>
+    <path d="M121.5 48.8h-10.3v35.7h-6.1V48.8H94.8v-5.3h26.7v5.3z"/>
+  </g>
+</svg>

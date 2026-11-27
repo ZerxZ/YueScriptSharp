@@ -1,0 +1,278 @@
+name: Build Cross-Platform yuescript_capi & Sync Upstream YueScript
+
+on:
+  schedule:
+    # Check IppClub/YueScript daily at 03:00 UTC
+    - cron: '0 3 * * *'
+  workflow_dispatch:
+    inputs:
+      yuescript_ref:
+        description: 'Optional upstream IppClub/YueScript branch, tag, or commit SHA (leave empty for latest main)'
+        required: false
+        default: ''
+      force_rebuild:
+        description: 'Force rebuild even if upstream commit SHA matches native/YUESCRIPT_UPSTREAM_VERSION'
+        required: false
+        type: boolean
+        default: false
+  push:
+    branches: [ main, master ]
+    paths:
+      - 'native/yuescript_capi/**'
+      - 'xmake.lua'
+      - '.github/workflows/build-native-and-sync.yml'
+
+permissions:
+  contents: write
+  pull-requests: write
+
+concurrency:
+  group: yuescript-native-sync
+  cancel-in-progress: false
+
+jobs:
+  check-upstream:
+    name: Check Upstream IppClub/YueScript
+    runs-on: ubuntu-latest
+    outputs:
+      should_build: ${{ steps.check.outputs.should_build }}
+      upstream_sha: ${{ steps.check.outputs.upstream_sha }}
+      upstream_short_sha: ${{ steps.check.outputs.upstream_short_sha }}
+      upstream_version: ${{ steps.check.outputs.upstream_version }}
+      current_sha: ${{ steps.check.outputs.current_sha }}
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Query upstream IppClub/YueScript commit & version
+        id: check
+        env:
+          GH_TOKEN: ${{ github.token }}
+          INPUT_REF: ${{ github.event.inputs.yuescript_ref }}
+          FORCE_REBUILD: ${{ github.event.inputs.force_rebuild }}
+        run: |
+          set -euo pipefail
+
+          REF="${INPUT_REF:-main}"
+          UPSTREAM_SHA=$(curl -fsSL -H "Accept: application/vnd.github+json" \
+            "https://api.github.com/repos/IppClub/YueScript/commits/${REF}" | jq -r '.sha')
+
+          if [ -z "$UPSTREAM_SHA" ] || [ "$UPSTREAM_SHA" = "null" ]; then
+            echo "Failed to resolve upstream commit for ref '${REF}'" >&2
+            exit 1
+          fi
+
+          # Extract yue::version directly from upstream yue_compiler.cpp (or fallback to short SHA)
+          UPSTREAM_VERSION=$(curl -fsSL \
+            "https://raw.githubusercontent.com/IppClub/YueScript/${UPSTREAM_SHA}/src/yuescript/yue_compiler.cpp" \
+            | grep -oE 'version\s*=\s*"[^"]+"' | head -n1 | sed -E 's/.*"([^"]+)"/\1/' || true)
+          UPSTREAM_VERSION="${UPSTREAM_VERSION:-${UPSTREAM_SHA:0:7}}"
+
+          CURRENT_SHA=""
+          if [ -f native/YUESCRIPT_UPSTREAM_VERSION ]; then
+            CURRENT_SHA=$(grep '^commit=' native/YUESCRIPT_UPSTREAM_VERSION | cut -d'=' -f2- | tr -d '\r\n' || true)
+          fi
+
+          SHOULD_BUILD="false"
+          if [ "${GITHUB_EVENT_NAME}" = "push" ] || [ "${FORCE_REBUILD}" = "true" ] || [ -n "${INPUT_REF}" ] || [ "${UPSTREAM_SHA}" != "${CURRENT_SHA}" ]; then
+            SHOULD_BUILD="true"
+          fi
+
+          echo "upstream_sha=${UPSTREAM_SHA}" >> "$GITHUB_OUTPUT"
+          echo "upstream_short_sha=${UPSTREAM_SHA:0:7}" >> "$GITHUB_OUTPUT"
+          echo "upstream_version=${UPSTREAM_VERSION}" >> "$GITHUB_OUTPUT"
+          echo "current_sha=${CURRENT_SHA}" >> "$GITHUB_OUTPUT"
+          echo "should_build=${SHOULD_BUILD}" >> "$GITHUB_OUTPUT"
+
+          echo "Current SHA : ${CURRENT_SHA:-<none>}"
+          echo "Upstream SHA: ${UPSTREAM_SHA} (version ${UPSTREAM_VERSION})"
+          echo "Should build: ${SHOULD_BUILD}"
+
+  build-native:
+    name: Build yuescript_capi (${{ matrix.rid }})
+    needs: check-upstream
+    if: needs.check-upstream.outputs.should_build == 'true'
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - rid: win-x64
+            os: windows-latest
+            plat: windows
+            arch: x64
+            binary: yuescript_capi.dll
+            cross_linux_arm64: false
+          - rid: win-arm64
+            os: windows-latest
+            plat: windows
+            arch: arm64
+            binary: yuescript_capi.dll
+            cross_linux_arm64: false
+          - rid: linux-x64
+            os: ubuntu-24.04
+            plat: linux
+            arch: x86_64
+            binary: libyuescript_capi.so
+            cross_linux_arm64: false
+          - rid: linux-arm64
+            os: ubuntu-24.04
+            plat: linux
+            arch: arm64
+            binary: libyuescript_capi.so
+            cross_linux_arm64: true
+          - rid: osx-x64
+            os: macos-15
+            plat: macosx
+            arch: x86_64
+            binary: libyuescript_capi.dylib
+            cross_linux_arm64: false
+          - rid: osx-arm64
+            os: macos-15
+            plat: macosx
+            arch: arm64
+            binary: libyuescript_capi.dylib
+            cross_linux_arm64: false
+
+    steps:
+      - name: Checkout YueScriptSharp
+        uses: actions/checkout@v4
+
+      - name: Checkout upstream IppClub/YueScript at pinned SHA
+        uses: actions/checkout@v4
+        with:
+          repository: IppClub/YueScript
+          ref: ${{ needs.check-upstream.outputs.upstream_sha }}
+          path: native/third_party/YueScript
+          fetch-depth: 1
+
+      - name: Install Linux ARM64 cross-compiler
+        if: matrix.cross_linux_arm64
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y g++-aarch64-linux-gnu binutils-aarch64-linux-gnu
+
+      - name: Setup xmake
+        uses: xmake-io/github-action-setup-xmake@v1
+
+      - name: Configure and build yuescript_capi (native)
+        if: ${{ !matrix.cross_linux_arm64 }}
+        run: |
+          xmake f -c -p ${{ matrix.plat }} -a ${{ matrix.arch }} -m release --yuescript_dir=native/third_party/YueScript -y
+          xmake -v
+
+      - name: Configure and build yuescript_capi (Linux ARM64 cross-compile)
+        if: matrix.cross_linux_arm64
+        run: |
+          xmake f -c -p cross -a arm64 -m release \
+            --sdk=/usr \
+            --cross=aarch64-linux-gnu- \
+            --yuescript_dir=native/third_party/YueScript -y
+          xmake -v
+          mkdir -p runtimes/linux-arm64/native
+          cp -f build/cross/arm64/release/libyuescript_capi.so runtimes/linux-arm64/native/libyuescript_capi.so
+
+      - name: Verify exported C ABI & zero Lua VM symbols (Linux/macOS)
+        if: runner.os != 'Windows'
+        run: |
+          set -euo pipefail
+          BIN="runtimes/${{ matrix.rid }}/native/${{ matrix.binary }}"
+          test -f "$BIN"
+          if [ "${{ runner.os }}" = "Linux" ]; then
+            NM_CMD="nm -D --defined-only"
+            if [ "${{ matrix.cross_linux_arm64 }}" = "true" ]; then
+              NM_CMD="aarch64-linux-gnu-nm -D --defined-only"
+            fi
+            $NM_CMD "$BIN" | grep -E '\byue_compile\b'
+            $NM_CMD "$BIN" | grep -E '\byue_free_result\b'
+            $NM_CMD "$BIN" | grep -E '\byue_version\b'
+            if $NM_CMD "$BIN" | grep -E '\bluaL?_newstate\b'; then
+              echo "ERROR: Lua VM symbols leaked into yuescript_capi!" >&2
+              exit 1
+            fi
+          else
+            nm -gU "$BIN" | grep -E '_yue_compile$'
+            nm -gU "$BIN" | grep -E '_yue_free_result$'
+            nm -gU "$BIN" | grep -E '_yue_version$'
+            if nm -gU "$BIN" | grep -E '_luaL?_newstate$'; then
+              echo "ERROR: Lua VM symbols leaked into yuescript_capi!" >&2
+              exit 1
+            fi
+          fi
+
+      - name: Verify staged binary (Windows)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $bin = "runtimes/${{ matrix.rid }}/native/${{ matrix.binary }}"
+          if (-not (Test-Path $bin)) { throw "Missing expected binary: $bin" }
+          Get-Item $bin | Format-List FullName, Length
+
+      - name: Upload native runtime artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: yuescript-capi-${{ matrix.rid }}
+          path: runtimes/${{ matrix.rid }}/native/${{ matrix.binary }}
+          if-no-files-found: error
+
+  verify-and-open-pr:
+    name: Verify Managed Tests & Open Update PR
+    needs: [ check-upstream, build-native ]
+    if: needs.check-upstream.outputs.should_build == 'true'
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Download all 6 RID native artifacts
+        uses: actions/download-artifact@v4
+        with:
+          pattern: yuescript-capi-*
+          path: _staged_artifacts
+
+      - name: Stage downloaded binaries into runtimes/<rid>/native/
+        run: |
+          set -euo pipefail
+          for dir in _staged_artifacts/yuescript-capi-*; do
+            rid="${dir#_staged_artifacts/yuescript-capi-}"
+            mkdir -p "runtimes/${rid}/native"
+            cp -vf "${dir}/"* "runtimes/${rid}/native/"
+          done
+          rm -rf _staged_artifacts
+          find runtimes -type f -exec ls -lh {} +
+
+      - name: Update native/YUESCRIPT_UPSTREAM_VERSION
+        run: |
+          cat > native/YUESCRIPT_UPSTREAM_VERSION <<EOF
+          version=${{ needs.check-upstream.outputs.upstream_version }}
+          commit=${{ needs.check-upstream.outputs.upstream_sha }}
+          EOF
+
+      - name: Setup .NET 8.0 and 10.0
+        uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: |
+            8.0.x
+            10.0.x
+
+      - name: Verify newly built linux-x64 native library with xUnit
+        run: dotnet test YueScriptSharp.sln --verbosity minimal
+
+      - name: Create Pull Request with updated cross-platform binaries
+        uses: peter-evans/create-pull-request@v7
+        with:
+          token: ${{ github.token }}
+          branch: chore/update-yuescript-capi-${{ needs.check-upstream.outputs.upstream_short_sha }}
+          delete-branch: true
+          commit-message: "chore(native): update yuescript_capi to YueScript ${{ needs.check-upstream.outputs.upstream_version }} (${{ needs.check-upstream.outputs.upstream_short_sha }})"
+          title: "chore(native): update yuescript_capi to YueScript ${{ needs.check-upstream.outputs.upstream_version }} (${{ needs.check-upstream.outputs.upstream_short_sha }})"
+          body: |
+            Automated native compiler sync triggered from [`IppClub/YueScript`](https://github.com/IppClub/YueScript).
+
+            - **Upstream Version**: `${{ needs.check-upstream.outputs.upstream_version }}`
+            - **Upstream Commit**: `IppClub/YueScript@${{ needs.check-upstream.outputs.upstream_sha }}`
+            - **Built Platforms**: `win-x64`, `win-arm64`, `linux-x64`, `linux-arm64`, `osx-x64`, `osx-arm64`
+            - **Verification**: Exported C ABI verified (`yue_compile`, `yue_free_result`, `yue_version`), zero Lua VM symbols linked, and full `dotnet test` (`net8.0` + `net10.0`) passed on `linux-x64`.
+          add-paths: |
+            runtimes/
+            native/YUESCRIPT_UPSTREAM_VERSION
