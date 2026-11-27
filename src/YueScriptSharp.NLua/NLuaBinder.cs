@@ -205,7 +205,11 @@ public sealed class NLuaBinder : IYueBinder
                                 else
                                     packed = { n = argc, ... }
                                 end
-                                return __yue_bridge_invoke(typeName, key, packed)
+                                local ok, res = __yue_bridge_invoke(typeName, key, packed)
+                                if not ok then
+                                    error(res, 2)
+                                end
+                                return res
                             end
                             methodCache[key] = fn
                             return fn
@@ -237,14 +241,22 @@ public sealed class NLuaBinder : IYueBinder
                     else
                         packed = { n = argc, ... }
                     end
-                    return __yue_bridge_invoke_meta(typeName, metaName, packed)
+                    local ok, res = __yue_bridge_invoke_meta(typeName, metaName, packed)
+                    if not ok then
+                        error(res, 2)
+                    end
+                    return res
                 end
             end
 
             function __yue_register_global_fn(fnName)
                 _G[fnName] = function(...)
                     local packed = { n = select('#', ...), ... }
-                    return __yue_bridge_invoke_global(fnName, packed)
+                    local ok, res = __yue_bridge_invoke_global(fnName, packed)
+                    if not ok then
+                        error(res, 2)
+                    end
+                    return res
                 end
             end
             """);
@@ -284,32 +296,37 @@ public sealed class NLuaBinder : IYueBinder
             return $"Member '{typeName}.{memberName}' is read-only.";
         }
 
-        accessor.Setter(NLuaObjectBackend.WrapFromLua(value, _lua));
-        return null;
+        try
+        {
+            accessor.Setter(NLuaObjectBackend.WrapFromLua(value, _lua));
+            return null;
+        }
+        catch (Exception ex)
+        {
+            return ex.InnerException?.Message ?? ex.Message;
+        }
     }
 
-    private object? BridgeInvoke(string typeName, string methodName, LuaTable packedArgs)
+    private bool BridgeInvoke(string typeName, string methodName, LuaTable packedArgs, out object? resultOrError)
     {
         try
         {
             if (!_types.TryGetValue(typeName, out BoundTypeRecord? record) ||
                 !record.Methods.TryGetValue(methodName, out Delegate? handler))
             {
-                throw new MissingMethodException($"Method '{typeName}.{methodName}' is not registered.");
+                resultOrError = $"Method '{typeName}.{methodName}' is not registered.";
+                return false;
             }
 
-            int argc = packedArgs["n"] is IConvertible c
-                ? c.ToInt32(CultureInfo.InvariantCulture)
-                : 0;
-
-            object?[] rawArgs = new object?[argc];
-            for (int i = 0; i < argc; i++)
-            {
-                rawArgs[i] = NLuaObjectBackend.WrapFromLua(packedArgs[i + 1], _lua);
-            }
-
+            object?[] rawArgs = UnpackArgs(packedArgs);
             object? result = InvokeDelegate(handler, rawArgs);
-            return NLuaObjectBackend.UnwrapForLua(result);
+            resultOrError = NLuaObjectBackend.UnwrapForLua(result);
+            return true;
+        }
+        catch (Exception ex)
+        {
+            resultOrError = ex.InnerException?.Message ?? ex.Message;
+            return false;
         }
         finally
         {
@@ -317,18 +334,25 @@ public sealed class NLuaBinder : IYueBinder
         }
     }
 
-    private object? BridgeInvokeMetamethod(string typeName, string metaName, LuaTable packedArgs)
+    private bool BridgeInvokeMetamethod(string typeName, string metaName, LuaTable packedArgs, out object? resultOrError)
     {
         try
         {
             if (!_types.TryGetValue(typeName, out BoundTypeRecord? record) ||
                 !record.Metamethods.TryGetValue(metaName, out Delegate? handler))
             {
-                throw new MissingMethodException($"Metamethod '{typeName}.{metaName}' is not registered.");
+                resultOrError = $"Metamethod '{typeName}.{metaName}' is not registered.";
+                return false;
             }
 
             object?[] rawArgs = UnpackArgs(packedArgs);
-            return NLuaObjectBackend.UnwrapForLua(InvokeDelegate(handler, rawArgs));
+            resultOrError = NLuaObjectBackend.UnwrapForLua(InvokeDelegate(handler, rawArgs));
+            return true;
+        }
+        catch (Exception ex)
+        {
+            resultOrError = ex.InnerException?.Message ?? ex.Message;
+            return false;
         }
         finally
         {
@@ -336,17 +360,24 @@ public sealed class NLuaBinder : IYueBinder
         }
     }
 
-    private object? BridgeInvokeGlobal(string fnName, LuaTable packedArgs)
+    private bool BridgeInvokeGlobal(string fnName, LuaTable packedArgs, out object? resultOrError)
     {
         try
         {
             if (!_globalFunctions.TryGetValue(fnName, out Delegate? handler))
             {
-                throw new MissingMethodException($"Global function '{fnName}' is not registered.");
+                resultOrError = $"Global function '{fnName}' is not registered.";
+                return false;
             }
 
             object?[] rawArgs = UnpackArgs(packedArgs);
-            return NLuaObjectBackend.UnwrapForLua(InvokeDelegate(handler, rawArgs));
+            resultOrError = NLuaObjectBackend.UnwrapForLua(InvokeDelegate(handler, rawArgs));
+            return true;
+        }
+        catch (Exception ex)
+        {
+            resultOrError = ex.InnerException?.Message ?? ex.Message;
+            return false;
         }
         finally
         {
