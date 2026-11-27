@@ -83,6 +83,9 @@ public sealed class YueCliApp
               -o, --output <path>       Output file or directory (for compile; use '-' for stdout)
               -e, --eval <code>         Inline YueScript source snippet
               -I, --path <dir>          Add directory to .yue module require search path (repeatable)
+              --format <lua|csharp>     Compile output format: 'lua' (default) or 'csharp' (AOT-embedded YueCompiledScript)
+              --csharp-namespace <ns>   Namespace for '--format csharp' output
+              --csharp-class-name <cls> Class name for '--format csharp' output
               --target <ver>            Target Lua version (5.1, 5.2, 5.3, 5.4, 5.5; default: 5.4)
               --sandbox                 Run in sandboxed Lua VM (disables os, io, debug, loadfile, dofile, loadlib)
               --show-lua                Print compiled Lua output before executing
@@ -99,6 +102,9 @@ public sealed class YueCliApp
         string? outputPath = null;
         string? inlineCode = null;
         string targetLua = "5.4";
+        string format = "lua";
+        string? csharpNamespace = null;
+        string? csharpClassName = null;
         bool reserveLines = true;
         bool implicitReturn = true;
         bool lintGlobal = false;
@@ -118,6 +124,15 @@ public sealed class YueCliApp
                 case "-e" or "--eval" when i + 1 < args.Length:
                     inlineCode = args[++i];
                     toStdout = true;
+                    break;
+                case "--format" when i + 1 < args.Length:
+                    format = args[++i].ToLowerInvariant();
+                    break;
+                case "--csharp-namespace" when i + 1 < args.Length:
+                    csharpNamespace = args[++i];
+                    break;
+                case "--csharp-class-name" when i + 1 < args.Length:
+                    csharpClassName = args[++i];
                     break;
                 case "--target" when i + 1 < args.Length:
                     targetLua = args[++i];
@@ -148,6 +163,12 @@ public sealed class YueCliApp
             }
         }
 
+        if (format is not ("lua" or "csharp"))
+        {
+            _error.WriteLine($"Unsupported format '{format}'. Supported formats: lua, csharp.");
+            return 1;
+        }
+
         var options = new YueCompileOptions
         {
             TargetLuaVersion = targetLua,
@@ -161,8 +182,11 @@ public sealed class YueCliApp
             if (inlineCode is not null)
             {
                 string lua = _compiler.Compile(inlineCode, options, "<eval>");
-                _output.Write(lua);
-                if (!lua.EndsWith('\n'))
+                string content = format == "csharp"
+                    ? FormatEmbeddedCSharp(lua, "<eval>.yue", csharpNamespace, csharpClassName ?? "YueEmbeddedScript")
+                    : lua;
+                _output.Write(content);
+                if (!content.EndsWith('\n'))
                 {
                     _output.WriteLine();
                 }
@@ -180,11 +204,15 @@ public sealed class YueCliApp
             {
                 string source = File.ReadAllText(inputPath, Encoding.UTF8);
                 string lua = _compiler.Compile(source, options, inputPath);
+                string defaultClassName = csharpClassName ?? ToCSharpIdentifier(Path.GetFileNameWithoutExtension(inputPath)) + "Script";
+                string content = format == "csharp"
+                    ? FormatEmbeddedCSharp(lua, Path.GetFileName(inputPath), csharpNamespace, defaultClassName)
+                    : lua;
 
                 if (toStdout)
                 {
-                    _output.Write(lua);
-                    if (!lua.EndsWith('\n'))
+                    _output.Write(content);
+                    if (!content.EndsWith('\n'))
                     {
                         _output.WriteLine();
                     }
@@ -192,13 +220,14 @@ public sealed class YueCliApp
                     return 0;
                 }
 
+                string ext = format == "csharp" ? ".cs" : ".lua";
                 string destination = string.IsNullOrWhiteSpace(outputPath)
-                    ? Path.ChangeExtension(inputPath, ".lua")
+                    ? Path.ChangeExtension(inputPath, ext)
                     : Directory.Exists(outputPath)
-                        ? Path.Combine(outputPath, Path.ChangeExtension(Path.GetFileName(inputPath), ".lua"))
+                        ? Path.Combine(outputPath, Path.ChangeExtension(Path.GetFileName(inputPath), ext))
                         : outputPath;
 
-                WriteUtf8File(destination, lua);
+                WriteUtf8File(destination, content);
                 _output.WriteLine($"Compiled {inputPath} -> {destination}");
                 return 0;
             }
@@ -632,6 +661,84 @@ public sealed class YueCliApp
                trimmed.StartsWith("class ", StringComparison.Ordinal) ||
                trimmed.StartsWith("switch ", StringComparison.Ordinal) ||
                trimmed.StartsWith("with ", StringComparison.Ordinal);
+    }
+
+    private static string FormatEmbeddedCSharp(
+        string luaCode,
+        string chunkName,
+        string? ns,
+        string className)
+    {
+        byte[] bytes = Encoding.UTF8.GetBytes(luaCode);
+        var sb = new StringBuilder();
+        sb.AppendLine("// <auto-generated />");
+        sb.AppendLine("#nullable enable");
+        sb.AppendLine();
+
+        string indent = string.Empty;
+        if (!string.IsNullOrWhiteSpace(ns))
+        {
+            sb.Append("namespace ").AppendLine(ns);
+            sb.AppendLine("{");
+            indent = "    ";
+        }
+
+        sb.Append(indent).Append("public static class ").AppendLine(className);
+        sb.Append(indent).AppendLine("{");
+        sb.Append(indent).Append("    public static global::System.ReadOnlySpan<byte> LuaUtf8 => [");
+
+        for (int i = 0; i < bytes.Length; i++)
+        {
+            if (i % 16 == 0)
+            {
+                sb.AppendLine();
+                sb.Append(indent).Append("        ");
+            }
+
+            sb.Append($"0x{bytes[i]:X2}, ");
+        }
+
+        sb.AppendLine();
+        sb.Append(indent).AppendLine("    ];");
+        sb.AppendLine();
+        sb.Append(indent)
+          .Append("    public static global::YueScriptSharp.Compilation.YueCompiledScript Script { get; } = ")
+          .Append("global::YueScriptSharp.Compilation.YueCompiledScript.FromLuaUtf8(LuaUtf8, \"")
+          .Append(chunkName.Replace("\\", "\\\\").Replace("\"", "\\\""))
+          .AppendLine("\");");
+        sb.Append(indent).AppendLine("}");
+
+        if (!string.IsNullOrWhiteSpace(ns))
+        {
+            sb.AppendLine("}");
+        }
+
+        return sb.ToString();
+    }
+
+    private static string ToCSharpIdentifier(string name)
+    {
+        var sb = new StringBuilder(name.Length);
+        bool upperNext = true;
+        foreach (char c in name)
+        {
+            if (char.IsLetterOrDigit(c))
+            {
+                sb.Append(upperNext ? char.ToUpperInvariant(c) : c);
+                upperNext = false;
+            }
+            else
+            {
+                upperNext = true;
+            }
+        }
+
+        if (sb.Length == 0 || char.IsDigit(sb[0]))
+        {
+            sb.Insert(0, '_');
+        }
+
+        return sb.ToString();
     }
 
     private static void WriteUtf8File(string destination, string content)

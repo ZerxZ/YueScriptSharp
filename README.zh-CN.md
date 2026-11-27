@@ -51,11 +51,13 @@ print "Healed #{Player.max_hp}, bonus count = #{#bonus}"
 - **编译器与 Lua 运行时彻底解耦** — `native/yuescript_capi` 仅封装官方 `IppClub/YueScript` C++20 编译器核心（`YUE_COMPILER_ONLY` + `YUE_NO_MACRO`），**不链接任何 Lua VM 符号**，彻底消除与 `NLua`、`Laylua`、`NuLua` 或 `Lua-CSharp` 的符号冲突。
 - **最低 .NET 8.0 LTS + 现代 .NET 10 / C# 14** — 运行时库多目标 `net8.0;net9.0;net10.0`（`<LangVersion>14</LangVersion>`），并通过 `#if NET9_0_OR_GREATER` 条件启用 `System.Threading.Lock` 等新运行时优化。
 - **NativeAOT 与裁剪友好** — `YueScriptSharp.Native` 与 `YueScriptSharp` 全面启用 `IsAotCompatible=true`、`IsTrimmable=true` 与 `[LibraryImport]` P/Invoke，全方案 0 警告编译。
-- **Roslyn 增量源生成器（`YueScriptSharp.Generators`）**：
-  - 声明式 `[YueExport]`、`[YueMember]`、`[YueIgnore]`、`[YueHook(AllowMultiple = true, Priority, Filter)]`。
+- **三大 Roslyn 增量源生成器（`YueScriptSharp.Generators`）**：
+  - **`YueExportGenerator`**：`[YueExport]`、`[YueGlobal]`（`_G` 顶层函数或全局模块）、`[YueMember]`、`[YueIgnore]`、`[YueHook(AllowMultiple = true, Priority, Filter)]`、`[YueConstructor]`、`[YueMetamethod]`（`__tostring`、`__len`、`__add`、`__call` 等）、`[YueRange]`、`[YueValues]`、`[YueDoc]`、`[YueDeprecated]`。
+  - **`YueEnumGenerator`**：`[YueEnum(ExportAsStrings?)]` 自动生成只读 Lua 枚举导出器（`<Enum>YueExport.Instance`）与 LuaLS `---@enum` 声明。
+  - **`YueTableModelGenerator`**：`[YueFromTable]` 生成零反射 `IYueTableModel<T>`（`FromTable` / `TryFromTable` / `WriteToTable` 与 `engine.EvaluateTable<T>(...)`），支持 `[YueRequired]`、`[YueDefault]`、`[YueRange]`、`[YueValues]`、枚举与嵌套 DTO。
   - 准确识别缩写边界的 `NamingConverter.ToSnakeCase`（`MaxHP -> max_hp`、`GetHTTPResponse -> get_http_response`）。
   - 支持 MSBuild 属性 `<YueSnakeCaseByDefault>`（默认 `true`），优先级：`显式名称 > 成员级 SnakeCase > 类级 SnakeCase > MSBuild 全局属性`。
-  - 编译期诊断：`YUE001`（缺少 `partial`）与 `YUE002`（最终 `ScriptName` 冲突并自动剔除冲突成员）。
+  - 编译期诊断：`YUE001`–`YUE006`（缺少 `partial`、重名冲突、不支持开放泛型/`ref struct`、非 `partial` DTO、非法 `[YueRange]`、重复/非法 `[YueMetamethod]`）。
 - **LuaLS 注解发射与 `.luarc.json` 联动** — 自动生成 `---@meta`、`---@class`、`---@field`、`---@param`、`---@return` 与 `---@overload`（支持可空 `?`、默认值注释与 Lua 保留字避让如 `end -> p_end`）。
 - **源码行号还原与内容哈希缓存** — `YueCompiler` 内置基于 SHA-256 的编译缓存；`YueSourceMapper` 解析 `-- <line>` 注释，将 Lua 运行时报错堆栈精确还原至 `.yue` 行号（`YueRuntimeException`）。
 - **沙箱模式与 `.yue` 模块加载器** — `YueLuaEngine.CreateSandboxed()` 移除 `os`、`io`、`debug`、`dofile`、`loadfile`、`package.loadlib` 与 C 加载器，同时内置 `.yue` 的 `require` 加载器。
@@ -95,6 +97,9 @@ Console.WriteLine(result); // 110
 ```bash
 # 编译单个 .yue 文件或整个目录为 .lua
 dotnet run --project src/YueScriptSharp.Cli -- compile scripts/main.yue -o out/main.lua
+
+# AOT 预编译并嵌入为 C# ReadOnlySpan<byte> 静态类（生产环境可完全免带原生编译器 DLL！）
+dotnet run --project src/YueScriptSharp.Cli -- compile scripts/main.yue -o MainScript.g.cs --format csharp --csharp-namespace MyApp.Scripts
 
 # 编译内联 YueScript 片段并输出到标准输出
 dotnet run --project src/YueScriptSharp.Cli -- compile -e "add = (a, b) -> a + b"
@@ -216,12 +221,16 @@ engine.DoYueString("Player\\heal 20", chunkName: "buff.yue");
 engine.EventBus.Publish("combat.hit", 15, filterTag: "player.hero");
 ```
 
-## 编译期诊断规则（YUE001 / YUE002）
+## 编译期诊断规则（YUE001 – YUE006）
 
 | 诊断 ID | 级别 | 说明 |
 | :--- | :--- | :--- |
 | `YUE001` | Error | 标记 `[YueExport]` 的类型未声明 `partial` 修饰符。 |
-| `YUE002` | Error | 同一导出类中不同成员转换后的最终 `ScriptName` 发生重名冲突（列出所有冲突 C# 成员名并自动剔除生成）。 |
+| `YUE002` | Error | 同一类型中不同成员转换后的最终 `ScriptName` 发生重名冲突（列出所有冲突 C# 成员名并自动剔除生成）。 |
+| `YUE003` | Error | `[YueExport]` / `[YueGlobal]` / `[YueFromTable]` 标记在开放泛型类或 `ref struct` 上。 |
+| `YUE004` | Error | `[YueFromTable]` 类型未声明为非静态 `partial` 类、记录或结构体。 |
+| `YUE005` | Error | `[YueRange(min, max)]` 存在 `min > max` 或标记在非数值类型成员上。 |
+| `YUE006` | Error | 同一导出类型中 `[YueMetamethod]` 重复声明或签名不兼容。 |
 
 ## LuaLS 与 `.luarc.json` 配置
 

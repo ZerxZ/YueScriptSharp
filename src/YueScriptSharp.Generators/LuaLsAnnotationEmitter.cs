@@ -1,16 +1,17 @@
 using System;
 using System.Collections.Generic;
-using System.Collections.Immutable;
-using System.Linq;
+using System.Globalization;
 using System.Text;
+using YueScriptSharp.Generators.Internal;
 using YueScriptSharp.Generators.Models;
 
 namespace YueScriptSharp.Generators
 {
     /// <summary>
     /// Emits LuaLS (<c>lua-language-server</c>) <c>---@meta</c> type declaration files from exported models.
-    /// Supports <c>---@class</c>, <c>---@field</c>, <c>---@param</c>, <c>---@return</c>, <c>---@overload</c>,
-    /// nullable parameters, default value annotations, and Lua reserved keyword escaping.
+    /// Supports <c>---@class</c>, <c>---@enum</c>, <c>---@field</c>, <c>---@param</c>, <c>---@return</c>,
+    /// <c>---@overload</c>, <c>---@deprecated</c>, doc comments, literal unions, ranges, defaults,
+    /// and Lua reserved keyword escaping.
     /// </summary>
     public static class LuaLsAnnotationEmitter
     {
@@ -36,7 +37,7 @@ namespace YueScriptSharp.Generators
         }
 
         /// <summary>
-        /// Emits a complete <c>---@meta</c> LuaLS declaration file for the supplied exported types.
+        /// Emits a complete <c>---@meta</c> LuaLS declaration file for the supplied exported types and global modules.
         /// </summary>
         public static string EmitFile(IEnumerable<ExportedTypeModel> types)
         {
@@ -54,7 +55,14 @@ namespace YueScriptSharp.Generators
                 }
 
                 first = false;
-                EmitType(sb, type);
+                if (type.IsGlobalModule && !type.HasExplicitGlobalScriptName)
+                {
+                    EmitTopLevelGlobals(sb, type);
+                }
+                else
+                {
+                    EmitType(sb, type);
+                }
             }
 
             return sb.ToString();
@@ -71,6 +79,175 @@ namespace YueScriptSharp.Generators
             return sb.ToString();
         }
 
+        /// <summary>
+        /// Emits a complete <c>---@meta</c> file containing LuaLS <c>---@enum</c> declarations.
+        /// </summary>
+        public static string EmitEnums(IEnumerable<ExportedEnumModel> enums)
+        {
+            var sb = new StringBuilder();
+            sb.AppendLine("---@meta");
+            sb.AppendLine("-- Auto-generated LuaLS enums by YueScriptSharp.Generators. Do not edit manually.");
+            sb.AppendLine();
+
+            bool first = true;
+            foreach (ExportedEnumModel en in enums)
+            {
+                if (!first)
+                {
+                    sb.AppendLine();
+                }
+
+                first = false;
+                if (!string.IsNullOrWhiteSpace(en.Category))
+                {
+                    sb.Append("-- Category: ").AppendLine(en.Category);
+                }
+
+                EmitDoc(sb, en.Doc);
+                EmitDeprecated(sb, en.IsDeprecated, en.DeprecatedMessage);
+                sb.Append("---@enum ").AppendLine(en.ScriptName);
+                sb.Append(en.ScriptName).AppendLine(" = {");
+
+                foreach (EnumMemberModel m in en.Members)
+                {
+                    if (m.Doc is not null && !string.IsNullOrWhiteSpace(m.Doc.Summary))
+                    {
+                        sb.Append("    --- ").AppendLine(m.Doc.Summary);
+                    }
+
+                    if (m.IsDeprecated)
+                    {
+                        sb.Append("    ---@deprecated");
+                        if (!string.IsNullOrWhiteSpace(m.DeprecatedMessage))
+                        {
+                            sb.Append(' ').Append(m.DeprecatedMessage);
+                        }
+
+                        sb.AppendLine();
+                    }
+
+                    string valueLiteral = en.ExportAsStrings
+                        ? GeneratorHelpers.Quote(m.ResolvedScriptName)
+                        : m.NumericValue.ToString(CultureInfo.InvariantCulture);
+
+                    sb.Append("    ")
+                      .Append(m.ResolvedScriptName)
+                      .Append(" = ")
+                      .Append(valueLiteral)
+                      .AppendLine(",");
+                }
+
+                sb.AppendLine("}");
+            }
+
+            return sb.ToString();
+        }
+
+        /// <summary>
+        /// Emits a complete <c>---@meta</c> file containing LuaLS DTO <c>---@class</c> declarations for <c>[YueFromTable]</c> types.
+        /// </summary>
+        public static string EmitTableModels(IEnumerable<TableModelDescriptor> models)
+        {
+            var sb = new StringBuilder();
+            sb.AppendLine("---@meta");
+            sb.AppendLine("-- Auto-generated LuaLS DTO table models by YueScriptSharp.Generators. Do not edit manually.");
+            sb.AppendLine();
+
+            bool first = true;
+            foreach (TableModelDescriptor model in models)
+            {
+                if (!first)
+                {
+                    sb.AppendLine();
+                }
+
+                first = false;
+                if (!string.IsNullOrWhiteSpace(model.Category))
+                {
+                    sb.Append("-- Category: ").AppendLine(model.Category);
+                }
+
+                EmitDoc(sb, model.Doc);
+                sb.Append("---@class ").AppendLine(model.ScriptName);
+
+                foreach (TableFieldModel f in model.Fields)
+                {
+                    string fieldLuaType = f.AllowedValues.IsEmpty
+                        ? f.LuaType
+                        : GeneratorHelpers.FormatStringUnionLuaType(f.AllowedValues);
+                    bool optional = !f.IsRequired && (f.IsNullable || f.HasDefaultValue);
+                    if (optional && fieldLuaType.EndsWith("?", StringComparison.Ordinal))
+                    {
+                        fieldLuaType = fieldLuaType.Substring(0, fieldLuaType.Length - 1);
+                    }
+
+                    sb.Append("---@field ")
+                      .Append(f.ResolvedScriptName)
+                      .Append(optional ? "?" : string.Empty)
+                      .Append(' ')
+                      .Append(fieldLuaType);
+
+                    var notes = new List<string>();
+                    if (f.IsRequired)
+                    {
+                        notes.Add("(required)");
+                    }
+
+                    if (f.HasDefaultValue)
+                    {
+                        notes.Add($"default: {f.DefaultValueLuaLiteral ?? "nil"}");
+                    }
+
+                    if (f.Range is not null)
+                    {
+                        notes.Add($"[range: {f.Range.Min.ToString(CultureInfo.InvariantCulture)}..{f.Range.Max.ToString(CultureInfo.InvariantCulture)}]");
+                    }
+
+                    if (f.Doc is not null && !string.IsNullOrWhiteSpace(f.Doc.Summary))
+                    {
+                        notes.Add(f.Doc.Summary!);
+                    }
+
+                    if (notes.Count > 0)
+                    {
+                        sb.Append(' ').Append(string.Join(" ", notes));
+                    }
+
+                    sb.AppendLine();
+                }
+            }
+
+            return sb.ToString();
+        }
+
+        private static void EmitTopLevelGlobals(StringBuilder sb, ExportedTypeModel type)
+        {
+            if (!string.IsNullOrWhiteSpace(type.Category))
+            {
+                sb.Append("-- Global Module Category: ").AppendLine(type.Category);
+            }
+
+            EmitDoc(sb, type.Doc);
+
+            foreach (ExportedMemberModel member in type.Members)
+            {
+                if (member.Kind == ExportedMemberKind.Method)
+                {
+                    continue;
+                }
+
+                EmitDoc(sb, member.Doc);
+                EmitDeprecated(sb, member.IsDeprecated, member.DeprecatedMessage);
+                string luaType = member.AllowedValues.IsEmpty
+                    ? member.LuaType
+                    : GeneratorHelpers.FormatStringUnionLuaType(member.AllowedValues);
+                sb.Append("---@type ").AppendLine(luaType);
+                sb.Append(member.ResolvedScriptName).AppendLine(" = nil");
+            }
+
+            EmitMethodGroups(sb, type, ownerPrefix: null);
+        }
+
         private static void EmitType(StringBuilder sb, ExportedTypeModel type)
         {
             if (!string.IsNullOrWhiteSpace(type.Category))
@@ -78,20 +255,49 @@ namespace YueScriptSharp.Generators
                 sb.Append("-- Category: ").AppendLine(type.Category);
             }
 
+            EmitDoc(sb, type.Doc);
+            EmitDeprecated(sb, type.IsDeprecated, type.DeprecatedMessage);
             sb.Append("---@class ").AppendLine(type.ScriptName);
 
             foreach (ExportedMemberModel member in type.Members)
             {
                 if (member.Kind == ExportedMemberKind.Property || member.Kind == ExportedMemberKind.Field)
                 {
+                    string luaType = member.AllowedValues.IsEmpty
+                        ? member.LuaType
+                        : GeneratorHelpers.FormatStringUnionLuaType(member.AllowedValues);
+
                     sb.Append("---@field ")
                       .Append(member.ResolvedScriptName)
                       .Append(' ')
-                      .Append(member.LuaType);
+                      .Append(luaType);
 
+                    var notes = new List<string>();
                     if (member.IsReadOnly)
                     {
-                        sb.Append(" (readonly)");
+                        notes.Add("(readonly)");
+                    }
+
+                    if (member.Range is not null)
+                    {
+                        notes.Add($"[range: {member.Range.Min.ToString(CultureInfo.InvariantCulture)}..{member.Range.Max.ToString(CultureInfo.InvariantCulture)}]");
+                    }
+
+                    if (member.IsDeprecated)
+                    {
+                        notes.Add(string.IsNullOrWhiteSpace(member.DeprecatedMessage)
+                            ? "(deprecated)"
+                            : $"(deprecated: {member.DeprecatedMessage})");
+                    }
+
+                    if (member.Doc is not null && !string.IsNullOrWhiteSpace(member.Doc.Summary))
+                    {
+                        notes.Add(member.Doc.Summary!);
+                    }
+
+                    if (notes.Count > 0)
+                    {
+                        sb.Append(' ').Append(string.Join(" ", notes));
                     }
 
                     sb.AppendLine();
@@ -100,7 +306,30 @@ namespace YueScriptSharp.Generators
 
             sb.Append(type.ScriptName).AppendLine(" = {}");
 
-            // Group methods by ResolvedScriptName so C# overloads emit ---@overload signatures.
+            // Emit [YueConstructor] static factories
+            if (!type.Constructors.IsEmpty)
+            {
+                foreach (ConstructorModel ctor in type.Constructors)
+                {
+                    sb.AppendLine();
+                    EmitDoc(sb, ctor.Doc);
+                    var paramNames = EmitParamLines(sb, ctor.Parameters);
+                    sb.Append("---@return ").AppendLine(type.ScriptName);
+                    sb.Append("function ")
+                      .Append(type.ScriptName)
+                      .Append('.')
+                      .Append(ctor.ScriptName)
+                      .Append('(')
+                      .Append(string.Join(", ", paramNames))
+                      .AppendLine(") end");
+                }
+            }
+
+            EmitMethodGroups(sb, type, ownerPrefix: type.ScriptName);
+        }
+
+        private static void EmitMethodGroups(StringBuilder sb, ExportedTypeModel type, string? ownerPrefix)
+        {
             var methodGroups = new List<(string ScriptName, List<ExportedMemberModel> Overloads)>();
             var groupIndex = new Dictionary<string, int>(StringComparer.Ordinal);
 
@@ -126,52 +355,127 @@ namespace YueScriptSharp.Generators
                 sb.AppendLine();
                 ExportedMemberModel primary = overloads[0];
 
-                // Emit ---@overload lines for additional overload signatures.
+                EmitDoc(sb, primary.Doc);
+                EmitDeprecated(sb, primary.IsDeprecated, primary.DeprecatedMessage);
+
                 for (int i = 1; i < overloads.Count; i++)
                 {
                     sb.Append("---@overload ")
                       .AppendLine(FormatFunctionType(overloads[i]));
                 }
 
-                // Emit ---@param lines for primary signature.
-                var paramNames = new List<string>(primary.Parameters.Length);
-                foreach (ParameterModel param in primary.Parameters)
-                {
-                    string escaped = param.IsParams ? "..." : EscapeLuaIdentifier(param.Name);
-                    paramNames.Add(escaped);
-
-                    string optionalSuffix = (param.IsNullable || param.HasDefaultValue) && !param.IsParams ? "?" : string.Empty;
-                    string paramLuaType = optionalSuffix.Length > 0 && param.LuaType.EndsWith("?", StringComparison.Ordinal)
-                        ? param.LuaType.Substring(0, param.LuaType.Length - 1)
-                        : param.LuaType;
-                    sb.Append("---@param ")
-                      .Append(escaped)
-                      .Append(optionalSuffix)
-                      .Append(' ')
-                      .Append(paramLuaType);
-
-                    if (param.HasDefaultValue)
-                    {
-                        sb.Append(" default: ").Append(param.DefaultValueText ?? "nil");
-                    }
-
-                    sb.AppendLine();
-                }
+                var paramNames = EmitParamLines(sb, primary.Parameters);
 
                 if (!primary.ReturnsVoid)
                 {
                     sb.Append("---@return ").AppendLine(primary.LuaType);
                 }
 
-                char separator = primary.IsStatic ? '.' : ':';
-                sb.Append("function ")
-                  .Append(type.ScriptName)
-                  .Append(separator)
-                  .Append(scriptName)
-                  .Append('(')
-                  .Append(string.Join(", ", paramNames))
-                  .AppendLine(") end");
+                if (ownerPrefix is null)
+                {
+                    sb.Append("function ")
+                      .Append(scriptName)
+                      .Append('(')
+                      .Append(string.Join(", ", paramNames))
+                      .AppendLine(") end");
+                }
+                else
+                {
+                    char separator = primary.IsStatic ? '.' : ':';
+                    sb.Append("function ")
+                      .Append(ownerPrefix)
+                      .Append(separator)
+                      .Append(scriptName)
+                      .Append('(')
+                      .Append(string.Join(", ", paramNames))
+                      .AppendLine(") end");
+                }
             }
+        }
+
+        private static List<string> EmitParamLines(StringBuilder sb, EquatableArray<ParameterModel> parameters)
+        {
+            var paramNames = new List<string>(parameters.Length);
+            foreach (ParameterModel param in parameters)
+            {
+                string escaped = param.IsParams ? "..." : EscapeLuaIdentifier(param.Name);
+                paramNames.Add(escaped);
+
+                string optionalSuffix = (param.IsNullable || param.HasDefaultValue) && !param.IsParams ? "?" : string.Empty;
+                string paramLuaType = optionalSuffix.Length > 0 && param.LuaType.EndsWith("?", StringComparison.Ordinal)
+                    ? param.LuaType.Substring(0, param.LuaType.Length - 1)
+                    : param.LuaType;
+
+                sb.Append("---@param ")
+                  .Append(escaped)
+                  .Append(optionalSuffix)
+                  .Append(' ')
+                  .Append(paramLuaType);
+
+                var notes = new List<string>();
+                if (param.HasDefaultValue)
+                {
+                    notes.Add($"default: {param.DefaultValueText ?? "nil"}");
+                }
+
+                if (param.Range is not null)
+                {
+                    notes.Add($"[range: {param.Range.Min.ToString(CultureInfo.InvariantCulture)}..{param.Range.Max.ToString(CultureInfo.InvariantCulture)}]");
+                }
+
+                if (param.Doc is not null && !string.IsNullOrWhiteSpace(param.Doc.Summary))
+                {
+                    notes.Add(param.Doc.Summary!);
+                }
+
+                if (notes.Count > 0)
+                {
+                    sb.Append(' ').Append(string.Join(" ", notes));
+                }
+
+                sb.AppendLine();
+            }
+
+            return paramNames;
+        }
+
+        private static void EmitDoc(StringBuilder sb, DocInfo? doc)
+        {
+            if (doc is null)
+            {
+                return;
+            }
+
+            if (!string.IsNullOrWhiteSpace(doc.Summary))
+            {
+                sb.Append("--- ").AppendLine(doc.Summary);
+            }
+
+            if (!string.IsNullOrWhiteSpace(doc.Remarks))
+            {
+                sb.Append("--- ").AppendLine(doc.Remarks);
+            }
+
+            if (!string.IsNullOrWhiteSpace(doc.Example))
+            {
+                sb.Append("--- Example: `").Append(doc.Example).AppendLine("`");
+            }
+        }
+
+        private static void EmitDeprecated(StringBuilder sb, bool isDeprecated, string? message)
+        {
+            if (!isDeprecated)
+            {
+                return;
+            }
+
+            sb.Append("---@deprecated");
+            if (!string.IsNullOrWhiteSpace(message))
+            {
+                sb.Append(' ').Append(message);
+            }
+
+            sb.AppendLine();
         }
 
         private static string FormatFunctionType(ExportedMemberModel method)

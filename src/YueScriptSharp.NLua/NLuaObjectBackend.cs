@@ -31,7 +31,13 @@ public sealed class NLuaObjectBackend : IYueObjectBackend
     {
         ObjectDisposedException.ThrowIf(_disposed, this);
         ArgumentException.ThrowIfNullOrEmpty(name);
-        return WrapFromLua(_table[name], _lua);
+        object? raw = _table[name];
+        if (raw is null && long.TryParse(name, System.Globalization.NumberStyles.Integer, System.Globalization.CultureInfo.InvariantCulture, out long index))
+        {
+            raw = _table[index];
+        }
+
+        return WrapFromLua(raw, _lua);
     }
 
     public void SetMember(string name, object? value)

@@ -15,6 +15,14 @@ on:
         required: false
         type: boolean
         default: false
+      delivery_mode:
+        description: 'How to deliver updated binaries: commit (direct push to main) or pr (requires Actions PR permission)'
+        required: false
+        type: choice
+        default: commit
+        options:
+          - commit
+          - pr
   push:
     branches: [ main, master ]
     paths:
@@ -215,14 +223,16 @@ jobs:
           path: runtimes/${{ matrix.rid }}/native/${{ matrix.binary }}
           if-no-files-found: error
 
-  verify-and-open-pr:
-    name: Verify Managed Tests & Open Update PR
+  verify-and-deliver:
+    name: Verify Managed Tests & Update Binaries
     needs: [ check-upstream, build-native ]
     if: needs.check-upstream.outputs.should_build == 'true'
     runs-on: ubuntu-24.04
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
 
       - name: Download all 6 RID native artifacts
         uses: actions/download-artifact@v4
@@ -258,7 +268,31 @@ jobs:
       - name: Verify newly built linux-x64 native library with xUnit
         run: dotnet test YueScriptSharp.sln --verbosity minimal
 
+      - name: Upload combined 6-RID bundle artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: yuescript-capi-all-rids-${{ needs.check-upstream.outputs.upstream_version }}
+          path: |
+            runtimes/
+            native/YUESCRIPT_UPSTREAM_VERSION
+
+      - name: Commit & push updated binaries directly to default branch
+        if: ${{ github.event.inputs.delivery_mode != 'pr' }}
+        run: |
+          set -euo pipefail
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add runtimes/ native/YUESCRIPT_UPSTREAM_VERSION
+          if git diff --cached --quiet; then
+            echo "No binary or version changes to commit."
+            exit 0
+          fi
+          git commit -m "chore(native): update yuescript_capi to YueScript ${{ needs.check-upstream.outputs.upstream_version }} (${{ needs.check-upstream.outputs.upstream_short_sha }})"
+          git pull --rebase origin "${GITHUB_REF_NAME}"
+          git push origin "HEAD:${GITHUB_REF_NAME}"
+
       - name: Create Pull Request with updated cross-platform binaries
+        if: ${{ github.event.inputs.delivery_mode == 'pr' }}
         uses: peter-evans/create-pull-request@v7
         with:
           token: ${{ github.token }}

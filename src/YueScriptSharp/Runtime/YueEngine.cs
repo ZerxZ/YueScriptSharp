@@ -30,6 +30,20 @@ public sealed class YueEngine : IDisposable
         Backend.RegisterModuleResolver(ResolveYueModule);
     }
 
+    /// <summary>
+    /// Fluent factory inspired by ChibiRuby <c>MRubyState.Create(cfg =&gt; ...)</c>.
+    /// </summary>
+    public static YueEngine Create(
+        IYueLuaBackend backend,
+        Action<YueEngine>? configure = null,
+        YueCompiler? compiler = null,
+        YueCompileOptions? defaultCompileOptions = null)
+    {
+        var engine = new YueEngine(backend, compiler, defaultCompileOptions);
+        configure?.Invoke(engine);
+        return engine;
+    }
+
     public IYueLuaBackend Backend { get; }
     public YueCompiler Compiler { get; }
     public YueCompileOptions DefaultCompileOptions { get; }
@@ -120,6 +134,99 @@ public sealed class YueEngine : IDisposable
     }
 
     /// <summary>
+    /// Opt-in safe <c>Json</c> standard module (<c>Json.encode</c>, <c>Json.is_valid</c>),
+    /// inspired by ChibiRuby's opt-in <c>DefineJson()</c>.
+    /// </summary>
+    public YueEngine UseJson() => RegisterExport(YueJsonModule.Instance);
+
+    /// <summary>
+    /// Compiles and executes UTF-8 YueScript bytes (supports C# <c>"""..."""u8</c> literals).
+    /// </summary>
+    public void ExecuteYue(ReadOnlySpan<byte> yueSourceUtf8, string? chunkName = null, YueCompileOptions? options = null)
+        => ExecuteYue(Encoding.UTF8.GetString(yueSourceUtf8), chunkName, options);
+
+    /// <summary>
+    /// Compiles and evaluates UTF-8 YueScript bytes (supports C# <c>"""..."""u8</c> literals) into <see cref="YueValue"/>.
+    /// </summary>
+    public YueValue EvaluateValue(ReadOnlySpan<byte> yueSourceUtf8, string? chunkName = null, YueCompileOptions? options = null)
+        => EvaluateValue(Encoding.UTF8.GetString(yueSourceUtf8), chunkName, options);
+
+    /// <summary>
+    /// Compiles and evaluates YueScript source into a zero-boxing <see cref="YueValue"/>.
+    /// </summary>
+    public YueValue EvaluateValue(string yueSource, string? chunkName = null, YueCompileOptions? options = null)
+    {
+        object?[] results = DoYueString(yueSource, chunkName, options);
+        for (int i = 1; i < results.Length; i++)
+        {
+            if (results[i] is IDisposable extra)
+            {
+                extra.Dispose();
+            }
+        }
+
+        return results.Length > 0 ? YueValue.FromObject(results[0]) : YueValue.Nil;
+    }
+
+    /// <summary>
+    /// Executes a pre-compiled <see cref="YueCompiledScript"/> without invoking the native YueScript compiler at runtime.
+    /// </summary>
+    public object?[] Execute(YueCompiledScript script)
+    {
+        ObjectDisposedException.ThrowIf(_disposed, this);
+        ArgumentNullException.ThrowIfNull(script);
+
+        try
+        {
+            return Backend.ExecuteLua(script.LuaCode, script.ChunkName);
+        }
+        catch (Exception ex)
+        {
+            YueRuntimeException? mapped = Backend.TryTranslateException(ex, script.SourceMap, script.ChunkName);
+            if (mapped is not null)
+            {
+                throw mapped;
+            }
+
+            throw;
+        }
+    }
+
+    /// <summary>
+    /// Evaluates a pre-compiled <see cref="YueCompiledScript"/> into a <see cref="YueValue"/> without native compilation.
+    /// </summary>
+    public YueValue EvaluateValue(YueCompiledScript script)
+    {
+        object?[] results = Execute(script);
+        for (int i = 1; i < results.Length; i++)
+        {
+            if (results[i] is IDisposable extra)
+            {
+                extra.Dispose();
+            }
+        }
+
+        return results.Length > 0 ? YueValue.FromObject(results[0]) : YueValue.Nil;
+    }
+
+    /// <summary>
+    /// Evaluates a pre-compiled <see cref="YueCompiledScript"/> into a strongly-typed <see cref="IYueTableModel{TSelf}"/>.
+    /// </summary>
+    public T EvaluateTable<T>(YueCompiledScript script)
+        where T : IYueTableModel<T>
+    {
+        object?[] results = Execute(script);
+        using var table = results.Length > 0 ? results[0] as YueObject : null;
+        if (table is null)
+        {
+            throw new InvalidOperationException(
+                $"Pre-compiled script '{script.ChunkName}' returned nil instead of a table for '{typeof(T).Name}'.");
+        }
+
+        return T.FromTable(table);
+    }
+
+    /// <summary>
     /// Compiles and executes YueScript source code, discarding return values.
     /// </summary>
     public void ExecuteYue(
@@ -161,6 +268,27 @@ public sealed class YueEngine : IDisposable
         }
 
         return ConvertReturnValue<T>(results[0]);
+    }
+
+    /// <summary>
+    /// Compiles and executes a YueScript chunk returning a Lua table, deserializes it into
+    /// <typeparamref name="T"/> via its source-generated <see cref="IYueTableModel{TSelf}"/> implementation,
+    /// and disposes the temporary <see cref="YueObject"/> handle automatically.
+    /// </summary>
+    public T EvaluateTable<T>(
+        string yueSource,
+        string? chunkName = null,
+        YueCompileOptions? options = null)
+        where T : IYueTableModel<T>
+    {
+        using YueObject? table = EvaluateYue<YueObject>(yueSource, chunkName, options);
+        if (table is null)
+        {
+            throw new InvalidOperationException(
+                $"YueScript chunk '{chunkName ?? "chunk.yue"}' returned nil instead of a table for '{typeof(T).Name}'.");
+        }
+
+        return T.FromTable(table);
     }
 
     /// <summary>

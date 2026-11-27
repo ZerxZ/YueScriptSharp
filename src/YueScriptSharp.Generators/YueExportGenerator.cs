@@ -8,68 +8,56 @@ using System.Threading;
 using Microsoft.CodeAnalysis;
 using Microsoft.CodeAnalysis.CSharp;
 using Microsoft.CodeAnalysis.CSharp.Syntax;
-using Microsoft.CodeAnalysis.Diagnostics;
+using YueScriptSharp.Generators.Internal;
 using YueScriptSharp.Generators.Models;
 
 namespace YueScriptSharp.Generators
 {
     /// <summary>
-    /// Roslyn incremental source generator for <c>[YueExport]</c> types:
+    /// Roslyn incremental source generator for <c>[YueExport]</c> and <c>[YueGlobal]</c> types:
     /// emits compile-time <c>IYueExportable.BindTo</c>, <c>IYueHookable.BindHooks</c>,
-    /// diagnostics <c>YUE001</c>/<c>YUE002</c>, and aggregated LuaLS <c>---@meta</c> definitions.
+    /// constructor factories, Lua metamethods, runtime range/values validation,
+    /// diagnostics <c>YUE001</c>/<c>YUE002</c>/<c>YUE003</c>/<c>YUE005</c>/<c>YUE006</c>,
+    /// and aggregated LuaLS <c>---@meta</c> definitions.
     /// </summary>
     [Generator(LanguageNames.CSharp)]
     public sealed class YueExportGenerator : IIncrementalGenerator
     {
-        private const string YueExportAttributeFullName = "YueScriptSharp.Attributes.YueExportAttribute";
-        private const string YueMemberAttributeFullName = "YueScriptSharp.Attributes.YueMemberAttribute";
-        private const string YueIgnoreAttributeFullName = "YueScriptSharp.Attributes.YueIgnoreAttribute";
-        private const string YueHookAttributeFullName = "YueScriptSharp.Attributes.YueHookAttribute";
-
         public void Initialize(IncrementalGeneratorInitializationContext context)
         {
             IncrementalValueProvider<bool> globalSnakeCaseProvider =
-                context.AnalyzerConfigOptionsProvider.Select(static (options, _) => ReadSnakeCaseDefault(options));
+                context.AnalyzerConfigOptionsProvider.Select(static (options, _) => GeneratorHelpers.ReadSnakeCaseDefault(options));
 
-            IncrementalValuesProvider<ExportedTypeModel?> exportedTypes =
+            IncrementalValuesProvider<ExportedTypeModel> exportTypes =
                 context.SyntaxProvider.ForAttributeWithMetadataName(
-                    YueExportAttributeFullName,
+                    GeneratorHelpers.YueExportAttributeFullName,
                     predicate: static (node, _) => node is TypeDeclarationSyntax,
-                    transform: static (ctx, ct) => ExtractTypeModel(ctx, ct));
+                    transform: static (ctx, ct) => ExtractTypeModel(ctx, isGlobalModule: false, ct))
+                .Where(static m => m is not null)
+                .Select(static (m, _) => m!);
 
-            IncrementalValuesProvider<ExportedTypeModel> validModels =
-                exportedTypes
-                    .Where(static m => m is not null)
-                    .Select(static (m, _) => m!);
+            IncrementalValuesProvider<ExportedTypeModel> globalModules =
+                context.SyntaxProvider.ForAttributeWithMetadataName(
+                    GeneratorHelpers.YueGlobalAttributeFullName,
+                    predicate: static (node, _) => node is TypeDeclarationSyntax,
+                    transform: static (ctx, ct) => ExtractTypeModel(ctx, isGlobalModule: true, ct))
+                .Where(static m => m is not null)
+                .Select(static (m, _) => m!);
 
-            IncrementalValueProvider<(ImmutableArray<ExportedTypeModel> Types, bool GlobalSnakeCase)> combined =
-                validModels.Collect().Combine(globalSnakeCaseProvider);
+            IncrementalValueProvider<((ImmutableArray<ExportedTypeModel> Exports, ImmutableArray<ExportedTypeModel> Globals) All, bool GlobalSnakeCase)> combined =
+                exportTypes.Collect().Combine(globalModules.Collect()).Combine(globalSnakeCaseProvider);
 
-            context.RegisterSourceOutput(combined, static (spc, pair) => Execute(spc, pair.Types, pair.GlobalSnakeCase));
-        }
-
-        private static bool ReadSnakeCaseDefault(AnalyzerConfigOptionsProvider optionsProvider)
-        {
-            if (optionsProvider.GlobalOptions.TryGetValue("build_property.YueSnakeCaseByDefault", out string? raw) &&
-                !string.IsNullOrWhiteSpace(raw))
+            context.RegisterSourceOutput(combined, static (spc, tuple) =>
             {
-                if (string.Equals(raw.Trim(), "false", StringComparison.OrdinalIgnoreCase) ||
-                    string.Equals(raw.Trim(), "0", StringComparison.Ordinal))
-                {
-                    return false;
-                }
-
-                if (string.Equals(raw.Trim(), "true", StringComparison.OrdinalIgnoreCase) ||
-                    string.Equals(raw.Trim(), "1", StringComparison.Ordinal))
-                {
-                    return true;
-                }
-            }
-
-            return true;
+                ImmutableArray<ExportedTypeModel> allTypes = tuple.All.Exports.AddRange(tuple.All.Globals);
+                Execute(spc, allTypes, tuple.GlobalSnakeCase);
+            });
         }
 
-        private static ExportedTypeModel? ExtractTypeModel(GeneratorAttributeSyntaxContext ctx, CancellationToken ct)
+        private static ExportedTypeModel? ExtractTypeModel(
+            GeneratorAttributeSyntaxContext ctx,
+            bool isGlobalModule,
+            CancellationToken ct)
         {
             if (ctx.TargetSymbol is not INamedTypeSymbol typeSymbol ||
                 ctx.TargetNode is not TypeDeclarationSyntax typeDecl)
@@ -79,23 +67,32 @@ namespace YueScriptSharp.Generators
 
             ct.ThrowIfCancellationRequested();
 
-            AttributeData? exportAttr = ctx.Attributes.FirstOrDefault(a =>
-                string.Equals(a.AttributeClass?.ToDisplayString(), YueExportAttributeFullName, StringComparison.Ordinal));
-            if (exportAttr is null)
+            string targetAttrName = isGlobalModule
+                ? GeneratorHelpers.YueGlobalAttributeFullName
+                : GeneratorHelpers.YueExportAttributeFullName;
+
+            AttributeData? mainAttr = ctx.Attributes.FirstOrDefault(a =>
+                string.Equals(a.AttributeClass?.ToDisplayString(), targetAttrName, StringComparison.Ordinal));
+            if (mainAttr is null)
             {
                 return null;
             }
 
             bool isPartial = typeDecl.Modifiers.Any(static m => m.IsKind(SyntaxKind.PartialKeyword));
+            bool isStatic = typeSymbol.IsStatic;
+            bool isGeneric = typeSymbol.IsGenericType;
+            bool isRefLike = typeSymbol.IsRefLikeType;
 
-            string? explicitTypeName = GetConstructorStringArg(exportAttr, 0);
-            string typeScriptName = !string.IsNullOrWhiteSpace(explicitTypeName)
-                ? explicitTypeName!
-                : typeSymbol.Name;
+            string? explicitTypeName = GeneratorHelpers.GetConstructorStringArg(mainAttr, 0);
+            bool hasExplicitGlobalScriptName = !string.IsNullOrWhiteSpace(explicitTypeName);
+            string typeScriptName = hasExplicitGlobalScriptName ? explicitTypeName! : typeSymbol.Name;
 
-            bool typeReadOnly = GetNamedBoolArg(exportAttr, "ReadOnly", out bool hasTypeReadOnly) && hasTypeReadOnly;
-            bool hasTypeSnakeCase = TryGetNamedBoolArg(exportAttr, "SnakeCase", out bool typeSnakeCase);
-            string? category = GetNamedStringArg(exportAttr, "Category");
+            bool typeReadOnly = !isGlobalModule &&
+                GeneratorHelpers.TryGetNamedBoolArg(mainAttr, "ReadOnly", out bool ro) && ro;
+            bool hasTypeSnakeCase = GeneratorHelpers.TryGetNamedBoolArg(mainAttr, "SnakeCase", out bool typeSnakeCase);
+            string? category = GeneratorHelpers.GetNamedStringArg(mainAttr, "Category");
+            DocInfo? typeDoc = GeneratorHelpers.ExtractDoc(typeSymbol);
+            (bool typeDeprecated, string? typeDeprecatedMsg) = GeneratorHelpers.ExtractDeprecated(typeSymbol);
 
             string typeKeyword = typeDecl switch
             {
@@ -112,6 +109,8 @@ namespace YueScriptSharp.Generators
             string fqTypeName = typeSymbol.ToDisplayString(SymbolDisplayFormat.FullyQualifiedFormat);
             var membersBuilder = ImmutableArray.CreateBuilder<ExportedMemberModel>();
             var hooksBuilder = ImmutableArray.CreateBuilder<ExportedHookModel>();
+            var constructorsBuilder = ImmutableArray.CreateBuilder<ConstructorModel>();
+            var metamethodsBuilder = ImmutableArray.CreateBuilder<MetamethodModel>();
 
             foreach (ISymbol member in typeSymbol.GetMembers())
             {
@@ -122,41 +121,84 @@ namespace YueScriptSharp.Generators
                     continue;
                 }
 
-                // Always inspect [YueHook] on methods (even if private/internal or also exported).
-                if (member is IMethodSymbol hookMethod && hookMethod.MethodKind == MethodKind.Ordinary)
+                // [YueConstructor]
+                if (!isGlobalModule && !isStatic && member is IMethodSymbol ctorSymbol && ctorSymbol.MethodKind == MethodKind.Constructor)
                 {
-                    foreach (AttributeData attr in hookMethod.GetAttributes())
+                    AttributeData? ctorAttr = GeneratorHelpers.FindAttribute(ctorSymbol, GeneratorHelpers.YueConstructorAttributeFullName);
+                    if (ctorAttr is not null && ctorSymbol.DeclaredAccessibility == Accessibility.Public)
                     {
-                        if (!string.Equals(attr.AttributeClass?.ToDisplayString(), YueHookAttributeFullName, StringComparison.Ordinal))
+                        string ctorName = GeneratorHelpers.GetConstructorStringArg(ctorAttr, 0) ?? "new";
+                        if (string.IsNullOrWhiteSpace(ctorName))
                         {
-                            continue;
+                            ctorName = "new";
                         }
 
-                        string? eventName = GetConstructorStringArg(attr, 0);
-                        if (string.IsNullOrWhiteSpace(eventName))
+                        constructorsBuilder.Add(new ConstructorModel(
+                            ScriptName: ctorName,
+                            Parameters: GeneratorHelpers.ExtractParameters(ctorSymbol.Parameters),
+                            Doc: GeneratorHelpers.ExtractDoc(ctorSymbol),
+                            Location: DiagnosticLocationInfo.FromLocation(ctorSymbol.Locations.FirstOrDefault())));
+                    }
+
+                    continue;
+                }
+
+                // [YueHook] & [YueMetamethod] on ordinary methods
+                if (member is IMethodSymbol ordinaryMethod && ordinaryMethod.MethodKind == MethodKind.Ordinary)
+                {
+                    foreach (AttributeData attr in ordinaryMethod.GetAttributes())
+                    {
+                        string? attrFullName = attr.AttributeClass?.ToDisplayString();
+
+                        if (!isGlobalModule && string.Equals(attrFullName, GeneratorHelpers.YueHookAttributeFullName, StringComparison.Ordinal))
                         {
-                            continue;
+                            string? eventName = GeneratorHelpers.GetConstructorStringArg(attr, 0);
+                            if (!string.IsNullOrWhiteSpace(eventName))
+                            {
+                                hooksBuilder.Add(new ExportedHookModel(
+                                    MethodName: ordinaryMethod.Name,
+                                    EventName: eventName!,
+                                    Priority: GeneratorHelpers.GetNamedIntArg(attr, "Priority"),
+                                    Filter: GeneratorHelpers.GetNamedStringArg(attr, "Filter"),
+                                    ReturnsVoid: ordinaryMethod.ReturnsVoid,
+                                    ReturnTypeFullyQualified: ordinaryMethod.ReturnType.ToDisplayString(SymbolDisplayFormat.FullyQualifiedFormat),
+                                    Parameters: GeneratorHelpers.ExtractParameters(ordinaryMethod.Parameters)));
+                            }
                         }
-
-                        int priority = GetNamedIntArg(attr, "Priority");
-                        string? filter = GetNamedStringArg(attr, "Filter");
-
-                        hooksBuilder.Add(new ExportedHookModel(
-                            MethodName: hookMethod.Name,
-                            EventName: eventName!,
-                            Priority: priority,
-                            Filter: filter,
-                            ReturnsVoid: hookMethod.ReturnsVoid,
-                            ReturnTypeFullyQualified: hookMethod.ReturnType.ToDisplayString(SymbolDisplayFormat.FullyQualifiedFormat),
-                            Parameters: ExtractParameters(hookMethod.Parameters)));
+                        else if (!isGlobalModule && string.Equals(attrFullName, GeneratorHelpers.YueMetamethodAttributeFullName, StringComparison.Ordinal))
+                        {
+                            string kindName = ExtractMetamethodKindName(attr);
+                            metamethodsBuilder.Add(new MetamethodModel(
+                                MethodName: ordinaryMethod.Name,
+                                KindName: kindName,
+                                LuaMetamethodName: GeneratorHelpers.MapMetamethodName(kindName),
+                                ReturnsVoid: ordinaryMethod.ReturnsVoid,
+                                ReturnTypeFullyQualified: ordinaryMethod.ReturnType.ToDisplayString(SymbolDisplayFormat.FullyQualifiedFormat),
+                                Parameters: GeneratorHelpers.ExtractParameters(ordinaryMethod.Parameters),
+                                IsStatic: ordinaryMethod.IsStatic,
+                                Location: DiagnosticLocationInfo.FromLocation(ordinaryMethod.Locations.FirstOrDefault())));
+                        }
                     }
                 }
 
-                // Skip non-public members for script export unless explicitly marked with [YueMember].
-                AttributeData? memberAttr = FindAttribute(member, YueMemberAttributeFullName);
-                bool hasIgnoreAttr = FindAttribute(member, YueIgnoreAttributeFullName) is not null;
+                // Global modules only export static members (if static class) or public static/instance members.
+                if (isGlobalModule && !member.IsStatic)
+                {
+                    continue;
+                }
+
+                AttributeData? memberAttr = GeneratorHelpers.FindAttribute(member, GeneratorHelpers.YueMemberAttributeFullName);
+                bool hasIgnoreAttr = GeneratorHelpers.FindAttribute(member, GeneratorHelpers.YueIgnoreAttributeFullName) is not null;
 
                 if (hasIgnoreAttr)
+                {
+                    continue;
+                }
+
+                // Methods marked solely with [YueMetamethod] should not also be exposed as normal methods unless [YueMember] is present.
+                if (member is IMethodSymbol mm &&
+                    GeneratorHelpers.FindAttribute(mm, GeneratorHelpers.YueMetamethodAttributeFullName) is not null &&
+                    memberAttr is null)
                 {
                     continue;
                 }
@@ -166,12 +208,15 @@ namespace YueScriptSharp.Generators
                     continue;
                 }
 
-                string? explicitMemberName = memberAttr is not null ? GetConstructorStringArg(memberAttr, 0) : null;
+                string? explicitMemberName = memberAttr is not null ? GeneratorHelpers.GetConstructorStringArg(memberAttr, 0) : null;
                 bool memberSnakeCase = false;
-                bool hasMemberSnakeCase = memberAttr is not null && TryGetNamedBoolArg(memberAttr, "SnakeCase", out memberSnakeCase);
-
+                bool hasMemberSnakeCase = memberAttr is not null && GeneratorHelpers.TryGetNamedBoolArg(memberAttr, "SnakeCase", out memberSnakeCase);
                 bool memberAttrReadOnly = memberAttr is not null &&
-                    TryGetNamedBoolArg(memberAttr, "ReadOnly", out bool roVal) && roVal;
+                    GeneratorHelpers.TryGetNamedBoolArg(memberAttr, "ReadOnly", out bool roVal) && roVal;
+
+                DocInfo? doc = GeneratorHelpers.ExtractDoc(member);
+                (bool isDep, string? depMsg) = GeneratorHelpers.ExtractDeprecated(member);
+                EquatableArray<string> allowedValues = GeneratorHelpers.ExtractAllowedValues(member);
 
                 if (member is IPropertySymbol prop && !prop.IsIndexer)
                 {
@@ -185,7 +230,7 @@ namespace YueScriptSharp.Generators
                         CSharpName: prop.Name,
                         Kind: ExportedMemberKind.Property,
                         TypeFullyQualified: prop.Type.ToDisplayString(SymbolDisplayFormat.FullyQualifiedFormat),
-                        LuaType: MapToLuaType(prop.Type),
+                        LuaType: GeneratorHelpers.MapToLuaType(prop.Type),
                         IsReadOnly: effectiveReadOnly,
                         CanRead: canRead,
                         CanWrite: canWrite && !effectiveReadOnly,
@@ -195,7 +240,12 @@ namespace YueScriptSharp.Generators
                         ExplicitScriptName: explicitMemberName,
                         HasMemberSnakeCase: hasMemberSnakeCase,
                         MemberSnakeCase: memberSnakeCase,
-                        Location: DiagnosticLocationInfo.FromLocation(prop.Locations.FirstOrDefault())));
+                        Location: DiagnosticLocationInfo.FromLocation(prop.Locations.FirstOrDefault()),
+                        Doc: doc,
+                        DeprecatedMessage: depMsg,
+                        IsDeprecated: isDep,
+                        AllowedValues: allowedValues,
+                        Range: GeneratorHelpers.ExtractRange(prop, prop.Type)));
                 }
                 else if (member is IFieldSymbol field)
                 {
@@ -206,7 +256,7 @@ namespace YueScriptSharp.Generators
                         CSharpName: field.Name,
                         Kind: ExportedMemberKind.Field,
                         TypeFullyQualified: field.Type.ToDisplayString(SymbolDisplayFormat.FullyQualifiedFormat),
-                        LuaType: MapToLuaType(field.Type),
+                        LuaType: GeneratorHelpers.MapToLuaType(field.Type),
                         IsReadOnly: effectiveReadOnly,
                         CanRead: true,
                         CanWrite: !effectiveReadOnly,
@@ -216,7 +266,12 @@ namespace YueScriptSharp.Generators
                         ExplicitScriptName: explicitMemberName,
                         HasMemberSnakeCase: hasMemberSnakeCase,
                         MemberSnakeCase: memberSnakeCase,
-                        Location: DiagnosticLocationInfo.FromLocation(field.Locations.FirstOrDefault())));
+                        Location: DiagnosticLocationInfo.FromLocation(field.Locations.FirstOrDefault()),
+                        Doc: doc,
+                        DeprecatedMessage: depMsg,
+                        IsDeprecated: isDep,
+                        AllowedValues: allowedValues,
+                        Range: GeneratorHelpers.ExtractRange(field, field.Type)));
                 }
                 else if (member is IMethodSymbol method &&
                          method.MethodKind == MethodKind.Ordinary &&
@@ -226,17 +281,20 @@ namespace YueScriptSharp.Generators
                         CSharpName: method.Name,
                         Kind: ExportedMemberKind.Method,
                         TypeFullyQualified: method.ReturnType.ToDisplayString(SymbolDisplayFormat.FullyQualifiedFormat),
-                        LuaType: MapToLuaType(method.ReturnType),
+                        LuaType: GeneratorHelpers.MapToLuaType(method.ReturnType),
                         IsReadOnly: true,
                         CanRead: false,
                         CanWrite: false,
                         IsStatic: method.IsStatic,
                         ReturnsVoid: method.ReturnsVoid,
-                        Parameters: ExtractParameters(method.Parameters),
+                        Parameters: GeneratorHelpers.ExtractParameters(method.Parameters),
                         ExplicitScriptName: explicitMemberName,
                         HasMemberSnakeCase: hasMemberSnakeCase,
                         MemberSnakeCase: memberSnakeCase,
-                        Location: DiagnosticLocationInfo.FromLocation(method.Locations.FirstOrDefault())));
+                        Location: DiagnosticLocationInfo.FromLocation(method.Locations.FirstOrDefault()),
+                        Doc: doc,
+                        DeprecatedMessage: depMsg,
+                        IsDeprecated: isDep));
                 }
             }
 
@@ -249,11 +307,48 @@ namespace YueScriptSharp.Generators
                 Category: category,
                 IsReadOnly: typeReadOnly,
                 IsPartial: isPartial,
+                IsStatic: isStatic,
+                IsGeneric: isGeneric,
+                IsRefLike: isRefLike,
+                IsGlobalModule: isGlobalModule,
+                HasExplicitGlobalScriptName: hasExplicitGlobalScriptName,
                 HasTypeSnakeCase: hasTypeSnakeCase,
                 TypeSnakeCase: typeSnakeCase,
                 Location: DiagnosticLocationInfo.FromLocation(typeDecl.Identifier.GetLocation()),
                 Members: new EquatableArray<ExportedMemberModel>(membersBuilder.ToImmutable()),
-                Hooks: new EquatableArray<ExportedHookModel>(hooksBuilder.ToImmutable()));
+                Hooks: new EquatableArray<ExportedHookModel>(hooksBuilder.ToImmutable()),
+                Constructors: new EquatableArray<ConstructorModel>(constructorsBuilder.ToImmutable()),
+                Metamethods: new EquatableArray<MetamethodModel>(metamethodsBuilder.ToImmutable()),
+                Doc: typeDoc,
+                IsDeprecated: typeDeprecated,
+                DeprecatedMessage: typeDeprecatedMsg);
+        }
+
+        private static string ExtractMetamethodKindName(AttributeData attr)
+        {
+            if (attr.ConstructorArguments.Length > 0 && attr.ConstructorArguments[0].Value is int rawEnum)
+            {
+                return rawEnum switch
+                {
+                    0 => "ToString",
+                    1 => "Add",
+                    2 => "Sub",
+                    3 => "Mul",
+                    4 => "Div",
+                    5 => "Mod",
+                    6 => "Pow",
+                    7 => "Unm",
+                    8 => "Len",
+                    9 => "Eq",
+                    10 => "Lt",
+                    11 => "Le",
+                    12 => "Concat",
+                    13 => "Call",
+                    _ => "ToString"
+                };
+            }
+
+            return "ToString";
         }
 
         private static void Execute(
@@ -267,17 +362,37 @@ namespace YueScriptSharp.Generators
             }
 
             var resolvedValidTypes = new List<ExportedTypeModel>(rawTypes.Length);
-            var seenTypeNames = new HashSet<string>(StringComparer.Ordinal);
+            var seenKeys = new HashSet<string>(StringComparer.Ordinal);
 
             foreach (ExportedTypeModel type in rawTypes)
             {
-                // Avoid duplicate generation if a partial class appears across multiple files.
-                if (!seenTypeNames.Add(type.FullyQualifiedTypeName))
+                string dedupeKey = (type.IsGlobalModule ? "G:" : "E:") + type.FullyQualifiedTypeName;
+                if (!seenKeys.Add(dedupeKey))
                 {
                     continue;
                 }
 
-                if (!type.IsPartial)
+                if (type.IsGeneric)
+                {
+                    context.ReportDiagnostic(Diagnostic.Create(
+                        DiagnosticDescriptors.UnsupportedExportType,
+                        type.Location.ToLocation(),
+                        type.TypeName,
+                        "open generic types are not supported"));
+                    continue;
+                }
+
+                if (type.IsRefLike)
+                {
+                    context.ReportDiagnostic(Diagnostic.Create(
+                        DiagnosticDescriptors.UnsupportedExportType,
+                        type.Location.ToLocation(),
+                        type.TypeName,
+                        "ref structs cannot be boxed or held across script boundaries"));
+                    continue;
+                }
+
+                if (!type.IsPartial && !type.IsGlobalModule)
                 {
                     context.ReportDiagnostic(Diagnostic.Create(
                         DiagnosticDescriptors.ExportedTypeMustBePartial,
@@ -286,20 +401,72 @@ namespace YueScriptSharp.Generators
                     continue;
                 }
 
-                // Resolve ScriptName for every member using precedence:
-                // Explicit Name > Member SnakeCase > Class SnakeCase > MSBuild YueSnakeCaseByDefault
-                var resolvedMembers = new List<ExportedMemberModel>(type.Members.Length);
+                // Validate [YueRange] constraints (YUE005)
+                var validMembers = new List<ExportedMemberModel>(type.Members.Length);
                 foreach (ExportedMemberModel member in type.Members)
                 {
+                    if (member.Range is not null)
+                    {
+                        if (!member.Range.IsNumericTarget)
+                        {
+                            context.ReportDiagnostic(Diagnostic.Create(
+                                DiagnosticDescriptors.InvalidRangeAttribute,
+                                member.Range.Location.ToLocation(),
+                                member.CSharpName,
+                                "target member is not a numeric type"));
+                            continue;
+                        }
+
+                        if (member.Range.Min > member.Range.Max)
+                        {
+                            context.ReportDiagnostic(Diagnostic.Create(
+                                DiagnosticDescriptors.InvalidRangeAttribute,
+                                member.Range.Location.ToLocation(),
+                                member.CSharpName,
+                                $"min ({member.Range.Min}) cannot be greater than max ({member.Range.Max})"));
+                            continue;
+                        }
+                    }
+
                     string scriptName = ResolveScriptName(member, type, globalSnakeCase);
-                    resolvedMembers.Add(member with { ResolvedScriptName = scriptName });
+                    validMembers.Add(member with { ResolvedScriptName = scriptName });
+                }
+
+                // Validate [YueMetamethod] (YUE006)
+                var validMetamethods = new List<MetamethodModel>(type.Metamethods.Length);
+                var seenMetamethodKinds = new HashSet<string>(StringComparer.Ordinal);
+                foreach (MetamethodModel meta in type.Metamethods)
+                {
+                    if (!seenMetamethodKinds.Add(meta.KindName))
+                    {
+                        context.ReportDiagnostic(Diagnostic.Create(
+                            DiagnosticDescriptors.InvalidMetamethod,
+                            meta.Location.ToLocation(),
+                            type.TypeName,
+                            meta.KindName,
+                            meta.MethodName,
+                            $"metamethod '{meta.LuaMetamethodName}' is declared more than once on this type"));
+                        continue;
+                    }
+
+                    if (meta.KindName == "ToString" && meta.ReturnsVoid)
+                    {
+                        context.ReportDiagnostic(Diagnostic.Create(
+                            DiagnosticDescriptors.InvalidMetamethod,
+                            meta.Location.ToLocation(),
+                            type.TypeName,
+                            meta.KindName,
+                            meta.MethodName,
+                            "__tostring metamethod must return a value"));
+                        continue;
+                    }
+
+                    validMetamethods.Add(meta);
                 }
 
                 // Detect YUE002 collisions on ResolvedScriptName.
-                // Standard C# method overloads (all Method + same CSharpName) are allowed and map to LuaLS ---@overload.
-                // Any collision across different C# names OR mixed member kinds is reported as YUE002 and excluded.
                 var conflictingScriptNames = new HashSet<string>(StringComparer.Ordinal);
-                foreach (IGrouping<string, ExportedMemberModel> group in resolvedMembers.GroupBy(m => m.ResolvedScriptName, StringComparer.Ordinal))
+                foreach (IGrouping<string, ExportedMemberModel> group in validMembers.GroupBy(m => m.ResolvedScriptName, StringComparer.Ordinal))
                 {
                     List<ExportedMemberModel> items = group.ToList();
                     if (items.Count <= 1)
@@ -332,20 +499,28 @@ namespace YueScriptSharp.Generators
                         collidingMemberNames));
                 }
 
-                ImmutableArray<ExportedMemberModel> filteredMembers = resolvedMembers
+                ImmutableArray<ExportedMemberModel> filteredMembers = validMembers
                     .Where(m => !conflictingScriptNames.Contains(m.ResolvedScriptName))
                     .ToImmutableArray();
 
                 ExportedTypeModel resolvedType = type with
                 {
-                    Members = new EquatableArray<ExportedMemberModel>(filteredMembers)
+                    Members = new EquatableArray<ExportedMemberModel>(filteredMembers),
+                    Metamethods = new EquatableArray<MetamethodModel>(validMetamethods.ToImmutableArray())
                 };
 
                 resolvedValidTypes.Add(resolvedType);
 
-                string hintName = SanitizeHintName(resolvedType.FullyQualifiedTypeName) + ".YueExport.g.cs";
-                string generatedCode = EmitPartialBindingSource(resolvedType);
-                context.AddSource(hintName, generatedCode);
+                if (resolvedType.IsGlobalModule)
+                {
+                    string hintName = GeneratorHelpers.SanitizeHintName(resolvedType.FullyQualifiedTypeName) + ".YueGlobal.g.cs";
+                    context.AddSource(hintName, EmitGlobalModuleExporterSource(resolvedType));
+                }
+                else
+                {
+                    string hintName = GeneratorHelpers.SanitizeHintName(resolvedType.FullyQualifiedTypeName) + ".YueExport.g.cs";
+                    context.AddSource(hintName, EmitPartialBindingSource(resolvedType));
+                }
             }
 
             if (resolvedValidTypes.Count > 0)
@@ -374,6 +549,150 @@ namespace YueScriptSharp.Generators
             return useSnakeCase
                 ? NamingConverter.ToSnakeCase(member.CSharpName)
                 : member.CSharpName;
+        }
+
+        private static string EmitGlobalModuleExporterSource(ExportedTypeModel type)
+        {
+            var sb = new StringBuilder();
+            sb.AppendLine("// <auto-generated />");
+            sb.AppendLine("#nullable enable");
+            sb.AppendLine();
+
+            string indent = string.Empty;
+            if (!string.IsNullOrEmpty(type.Namespace))
+            {
+                sb.Append("namespace ").AppendLine(type.Namespace);
+                sb.AppendLine("{");
+                indent = "    ";
+            }
+
+            string exporterName = type.TypeName + "YueGlobalExport";
+            sb.Append(indent)
+              .Append("public sealed class ")
+              .Append(exporterName)
+              .AppendLine(" : global::YueScriptSharp.Runtime.IYueExportable");
+            sb.Append(indent).AppendLine("{");
+
+            string memberIndent = indent + "    ";
+            string bodyIndent = indent + "        ";
+
+            sb.Append(memberIndent)
+              .Append("public static ")
+              .Append(exporterName)
+              .Append(" Instance { get; } = new ")
+              .Append(exporterName)
+              .AppendLine("();");
+            sb.AppendLine();
+
+            sb.Append(memberIndent)
+              .AppendLine("public void BindTo(global::YueScriptSharp.Runtime.IYueBinder binder)");
+            sb.Append(memberIndent).AppendLine("{");
+            sb.Append(bodyIndent).AppendLine("global::System.ArgumentNullException.ThrowIfNull(binder);");
+
+            if (type.HasExplicitGlobalScriptName)
+            {
+                sb.Append(bodyIndent)
+                  .Append("binder.BeginType(")
+                  .Append(GeneratorHelpers.Quote(type.ScriptName))
+                  .Append(", ")
+                  .Append(type.Category is null ? "null" : GeneratorHelpers.Quote(type.Category))
+                  .AppendLine(", false);");
+            }
+
+            foreach (ExportedMemberModel member in type.Members)
+            {
+                if (member.Kind == ExportedMemberKind.Method)
+                {
+                    continue;
+                }
+
+                string getter = member.CanRead
+                    ? $"() => {type.FullyQualifiedTypeName}.{member.CSharpName}"
+                    : "() => null";
+                string setter = BuildSetterExpression(type.FullyQualifiedTypeName, member);
+
+                if (type.HasExplicitGlobalScriptName)
+                {
+                    string bindOp = member.Kind == ExportedMemberKind.Property ? "BindProperty" : "BindField";
+                    sb.Append(bodyIndent)
+                      .Append("binder.").Append(bindOp).Append('(')
+                      .Append(GeneratorHelpers.Quote(type.ScriptName)).Append(", ")
+                      .Append(GeneratorHelpers.Quote(member.ResolvedScriptName)).Append(", ")
+                      .Append(getter).Append(", ")
+                      .Append(setter).Append(", ")
+                      .Append(member.IsReadOnly ? "true" : "false")
+                      .AppendLine(");");
+                }
+                else
+                {
+                    sb.Append(bodyIndent)
+                      .Append("binder.BindGlobalValue(")
+                      .Append(GeneratorHelpers.Quote(member.ResolvedScriptName)).Append(", ")
+                      .Append(getter).Append(", ")
+                      .Append(setter).Append(", ")
+                      .Append(member.IsReadOnly ? "true" : "false")
+                      .AppendLine(");");
+                }
+            }
+
+            foreach (IGrouping<string, ExportedMemberModel> methodGroup in type.Members
+                         .Where(m => m.Kind == ExportedMemberKind.Method)
+                         .GroupBy(m => m.ResolvedScriptName, StringComparer.Ordinal))
+            {
+                List<ExportedMemberModel> overloads = methodGroup.ToList();
+                if (overloads.Count == 1)
+                {
+                    ExportedMemberModel m = overloads[0];
+                    string delegateType = GeneratorHelpers.BuildDelegateType(m.Parameters, m.ReturnsVoid, m.TypeFullyQualified);
+                    if (type.HasExplicitGlobalScriptName)
+                    {
+                        sb.Append(bodyIndent)
+                          .Append("binder.BindMethod(")
+                          .Append(GeneratorHelpers.Quote(type.ScriptName)).Append(", ")
+                          .Append(GeneratorHelpers.Quote(m.ResolvedScriptName)).Append(", (")
+                          .Append(delegateType).Append(')')
+                          .Append(type.FullyQualifiedTypeName).Append('.').Append(m.CSharpName)
+                          .AppendLine(");");
+                    }
+                    else
+                    {
+                        sb.Append(bodyIndent)
+                          .Append("binder.BindGlobalFunction(")
+                          .Append(GeneratorHelpers.Quote(m.ResolvedScriptName)).Append(", (")
+                          .Append(delegateType).Append(')')
+                          .Append(type.FullyQualifiedTypeName).Append('.').Append(m.CSharpName)
+                          .AppendLine(");");
+                    }
+                }
+                else
+                {
+                    EmitOverloadedMethodBinding(
+                        sb,
+                        bodyIndent,
+                        type,
+                        methodGroup.Key,
+                        overloads,
+                        bindAsGlobalFunction: !type.HasExplicitGlobalScriptName);
+                }
+            }
+
+            if (type.HasExplicitGlobalScriptName)
+            {
+                sb.Append(bodyIndent)
+                  .Append("binder.EndType(")
+                  .Append(GeneratorHelpers.Quote(type.ScriptName))
+                  .AppendLine(");");
+            }
+
+            sb.Append(memberIndent).AppendLine("}");
+            sb.Append(indent).AppendLine("}");
+
+            if (!string.IsNullOrEmpty(type.Namespace))
+            {
+                sb.AppendLine("}");
+            }
+
+            return sb.ToString();
         }
 
         private static string EmitPartialBindingSource(ExportedTypeModel type)
@@ -407,18 +726,15 @@ namespace YueScriptSharp.Generators
             string memberIndent = indent + "    ";
             string bodyIndent = indent + "        ";
 
-            // Emit BindTo
             sb.Append(memberIndent)
               .AppendLine("public void BindTo(global::YueScriptSharp.Runtime.IYueBinder binder)");
             sb.Append(memberIndent).AppendLine("{");
-            sb.Append(bodyIndent)
-              .Append("global::System.ArgumentNullException.ThrowIfNull(binder);")
-              .AppendLine();
+            sb.Append(bodyIndent).AppendLine("global::System.ArgumentNullException.ThrowIfNull(binder);");
             sb.Append(bodyIndent)
               .Append("binder.BeginType(")
-              .Append(Quote(type.ScriptName))
+              .Append(GeneratorHelpers.Quote(type.ScriptName))
               .Append(", ")
-              .Append(type.Category is null ? "null" : Quote(type.Category))
+              .Append(type.Category is null ? "null" : GeneratorHelpers.Quote(type.Category))
               .Append(", ")
               .Append(type.IsReadOnly ? "true" : "false")
               .AppendLine(");");
@@ -433,33 +749,34 @@ namespace YueScriptSharp.Generators
 
                 string target = member.IsStatic ? type.FullyQualifiedTypeName : "this";
                 string bindMethodName = member.Kind == ExportedMemberKind.Property ? "BindProperty" : "BindField";
-                string getter = member.CanRead
-                    ? $"() => {target}.{member.CSharpName}"
-                    : "() => null";
-                string setter = "null";
-                if (member.CanWrite && !member.IsReadOnly)
-                {
-                    string nonNullType = StripNullableReferenceSuffix(member.TypeFullyQualified);
-                    setter = $"value => {target}.{member.CSharpName} = value is null ? default! : (value is {nonNullType} typed ? typed : ({member.TypeFullyQualified})global::System.Convert.ChangeType(value, global::System.Nullable.GetUnderlyingType(typeof({nonNullType})) ?? typeof({nonNullType}), global::System.Globalization.CultureInfo.InvariantCulture))";
-                }
+                string getter = member.CanRead ? $"() => {target}.{member.CSharpName}" : "() => null";
+                string setter = BuildSetterExpression(target, member);
 
                 sb.Append(bodyIndent)
-                  .Append("binder.")
-                  .Append(bindMethodName)
-                  .Append('(')
-                  .Append(Quote(type.ScriptName))
-                  .Append(", ")
-                  .Append(Quote(member.ResolvedScriptName))
-                  .Append(", ")
-                  .Append(getter)
-                  .Append(", ")
-                  .Append(setter)
-                  .Append(", ")
+                  .Append("binder.").Append(bindMethodName).Append('(')
+                  .Append(GeneratorHelpers.Quote(type.ScriptName)).Append(", ")
+                  .Append(GeneratorHelpers.Quote(member.ResolvedScriptName)).Append(", ")
+                  .Append(getter).Append(", ")
+                  .Append(setter).Append(", ")
                   .Append(member.IsReadOnly ? "true" : "false")
                   .AppendLine(");");
             }
 
-            // Methods (grouped for overload support)
+            // [YueConstructor] factories
+            foreach (ConstructorModel ctor in type.Constructors)
+            {
+                string paramDecl = string.Join(", ", ctor.Parameters.Select((p, idx) => $"{p.TypeFullyQualified} p{idx}"));
+                string argPass = string.Join(", ", ctor.Parameters.Select((_, idx) => $"p{idx}"));
+                string funcType = GeneratorHelpers.BuildDelegateType(ctor.Parameters, returnsVoid: false, type.FullyQualifiedTypeName);
+                sb.Append(bodyIndent)
+                  .Append("binder.BindMethod(")
+                  .Append(GeneratorHelpers.Quote(type.ScriptName)).Append(", ")
+                  .Append(GeneratorHelpers.Quote(ctor.ScriptName)).Append(", (")
+                  .Append(funcType).Append(")((").Append(paramDecl).Append(") => new ")
+                  .Append(type.FullyQualifiedTypeName).Append('(').Append(argPass).AppendLine(")));");
+            }
+
+            // Methods
             foreach (IGrouping<string, ExportedMemberModel> methodGroup in type.Members
                          .Where(m => m.Kind == ExportedMemberKind.Method)
                          .GroupBy(m => m.ResolvedScriptName, StringComparer.Ordinal))
@@ -469,57 +786,59 @@ namespace YueScriptSharp.Generators
                 {
                     ExportedMemberModel m = overloads[0];
                     string target = m.IsStatic ? type.FullyQualifiedTypeName : "this";
-                    string delegateType = BuildDelegateType(m.Parameters, m.ReturnsVoid, m.TypeFullyQualified);
+                    string delegateType = GeneratorHelpers.BuildDelegateType(m.Parameters, m.ReturnsVoid, m.TypeFullyQualified);
 
                     sb.Append(bodyIndent)
                       .Append("binder.BindMethod(")
-                      .Append(Quote(type.ScriptName))
-                      .Append(", ")
-                      .Append(Quote(m.ResolvedScriptName))
-                      .Append(", (")
-                      .Append(delegateType)
-                      .Append(")")
-                      .Append(target)
-                      .Append('.')
-                      .Append(m.CSharpName)
+                      .Append(GeneratorHelpers.Quote(type.ScriptName)).Append(", ")
+                      .Append(GeneratorHelpers.Quote(m.ResolvedScriptName)).Append(", (")
+                      .Append(delegateType).Append(')')
+                      .Append(target).Append('.').Append(m.CSharpName)
                       .AppendLine(");");
                 }
                 else
                 {
-                    EmitOverloadedMethodBinding(sb, bodyIndent, type, methodGroup.Key, overloads);
+                    EmitOverloadedMethodBinding(sb, bodyIndent, type, methodGroup.Key, overloads, bindAsGlobalFunction: false);
                 }
+            }
+
+            // [YueMetamethod] bindings
+            foreach (MetamethodModel meta in type.Metamethods)
+            {
+                string target = meta.IsStatic ? type.FullyQualifiedTypeName : "this";
+                string delegateType = GeneratorHelpers.BuildDelegateType(meta.Parameters, meta.ReturnsVoid, meta.ReturnTypeFullyQualified);
+                sb.Append(bodyIndent)
+                  .Append("binder.BindMetamethod(")
+                  .Append(GeneratorHelpers.Quote(type.ScriptName)).Append(", ")
+                  .Append(GeneratorHelpers.Quote(meta.LuaMetamethodName)).Append(", (")
+                  .Append(delegateType).Append(')')
+                  .Append(target).Append('.').Append(meta.MethodName)
+                  .AppendLine(");");
             }
 
             sb.Append(bodyIndent)
               .Append("binder.EndType(")
-              .Append(Quote(type.ScriptName))
+              .Append(GeneratorHelpers.Quote(type.ScriptName))
               .AppendLine(");");
             sb.Append(memberIndent).AppendLine("}");
 
-            // Emit BindHooks when [YueHook] attributes are present.
             if (!type.Hooks.IsEmpty)
             {
                 sb.AppendLine();
                 sb.Append(memberIndent)
                   .AppendLine("public void BindHooks(global::YueScriptSharp.Runtime.IYueHookRegistry registry)");
                 sb.Append(memberIndent).AppendLine("{");
-                sb.Append(bodyIndent)
-                  .AppendLine("global::System.ArgumentNullException.ThrowIfNull(registry);");
+                sb.Append(bodyIndent).AppendLine("global::System.ArgumentNullException.ThrowIfNull(registry);");
 
                 foreach (ExportedHookModel hook in type.Hooks)
                 {
-                    string delegateType = BuildDelegateType(hook.Parameters, hook.ReturnsVoid, hook.ReturnTypeFullyQualified);
+                    string delegateType = GeneratorHelpers.BuildDelegateType(hook.Parameters, hook.ReturnsVoid, hook.ReturnTypeFullyQualified);
                     sb.Append(bodyIndent)
                       .Append("registry.RegisterHook(")
-                      .Append(Quote(hook.EventName))
-                      .Append(", (")
-                      .Append(delegateType)
-                      .Append(")this.")
-                      .Append(hook.MethodName)
-                      .Append(", ")
-                      .Append(hook.Priority.ToString(CultureInfo.InvariantCulture))
-                      .Append(", ")
-                      .Append(hook.Filter is null ? "null" : Quote(hook.Filter))
+                      .Append(GeneratorHelpers.Quote(hook.EventName)).Append(", (")
+                      .Append(delegateType).Append(")this.").Append(hook.MethodName).Append(", ")
+                      .Append(hook.Priority.ToString(CultureInfo.InvariantCulture)).Append(", ")
+                      .Append(hook.Filter is null ? "null" : GeneratorHelpers.Quote(hook.Filter))
                       .AppendLine(");");
                 }
 
@@ -536,19 +855,67 @@ namespace YueScriptSharp.Generators
             return sb.ToString();
         }
 
+        private static string BuildSetterExpression(string target, ExportedMemberModel member)
+        {
+            if (!member.CanWrite || member.IsReadOnly)
+            {
+                return "null";
+            }
+
+            string nonNullType = GeneratorHelpers.StripNullableReferenceSuffix(member.TypeFullyQualified);
+            string convertExpr = $"value is null ? default! : (value is {nonNullType} typed ? typed : ({member.TypeFullyQualified})global::System.Convert.ChangeType(value, global::System.Nullable.GetUnderlyingType(typeof({nonNullType})) ?? typeof({nonNullType}), global::System.Globalization.CultureInfo.InvariantCulture))";
+
+            bool hasValidation = member.Range is not null || !member.AllowedValues.IsEmpty;
+            if (!hasValidation)
+            {
+                return $"value => {target}.{member.CSharpName} = {convertExpr}";
+            }
+
+            var body = new StringBuilder();
+            body.Append($"value => {{ var __converted = {convertExpr}; ");
+
+            if (member.Range is not null)
+            {
+                string minLit = member.Range.Min.ToString("R", CultureInfo.InvariantCulture);
+                string maxLit = member.Range.Max.ToString("R", CultureInfo.InvariantCulture);
+                body.Append($"if ((object?)__converted is not null) {{ double __num = global::System.Convert.ToDouble(__converted, global::System.Globalization.CultureInfo.InvariantCulture); if (__num < {minLit} || __num > {maxLit}) throw new global::System.ArgumentOutOfRangeException({GeneratorHelpers.Quote(member.ResolvedScriptName)}, $\"Value '{{__num}}' for '{member.ResolvedScriptName}' must be between {minLit} and {maxLit}.\"); }} ");
+            }
+
+            if (!member.AllowedValues.IsEmpty)
+            {
+                string allowedChecks = string.Join(" && ", member.AllowedValues.Select(v => $"!string.Equals(__str, {GeneratorHelpers.Quote(v)}, global::System.StringComparison.Ordinal)"));
+                string allowedList = string.Join(", ", member.AllowedValues);
+                body.Append($"if (__converted is string __str && ({allowedChecks})) throw new global::System.ArgumentException($\"Value '{{__str}}' is not allowed for '{member.ResolvedScriptName}'. Allowed: {allowedList}.\"); ");
+            }
+
+            body.Append($"{target}.{member.CSharpName} = __converted; }}");
+            return body.ToString();
+        }
+
         private static void EmitOverloadedMethodBinding(
             StringBuilder sb,
             string indent,
             ExportedTypeModel type,
             string scriptName,
-            List<ExportedMemberModel> overloads)
+            List<ExportedMemberModel> overloads,
+            bool bindAsGlobalFunction)
         {
-            sb.Append(indent)
-              .Append("binder.BindMethod(")
-              .Append(Quote(type.ScriptName))
-              .Append(", ")
-              .Append(Quote(scriptName))
-              .AppendLine(", (global::System.Func<object?[], object?>)(args =>");
+            if (bindAsGlobalFunction)
+            {
+                sb.Append(indent)
+                  .Append("binder.BindGlobalFunction(")
+                  .Append(GeneratorHelpers.Quote(scriptName))
+                  .AppendLine(", (global::System.Func<object?[], object?>)(args =>");
+            }
+            else
+            {
+                sb.Append(indent)
+                  .Append("binder.BindMethod(")
+                  .Append(GeneratorHelpers.Quote(type.ScriptName)).Append(", ")
+                  .Append(GeneratorHelpers.Quote(scriptName))
+                  .AppendLine(", (global::System.Func<object?[], object?>)(args =>");
+            }
+
             sb.Append(indent).AppendLine("{");
 
             string innerIndent = indent + "    ";
@@ -567,7 +934,7 @@ namespace YueScriptSharp.Generators
                 for (int i = 0; i < paramCount; i++)
                 {
                     ParameterModel p = overload.Parameters[i];
-                    string nonNullParamType = StripNullableReferenceSuffix(p.TypeFullyQualified);
+                    string nonNullParamType = GeneratorHelpers.StripNullableReferenceSuffix(p.TypeFullyQualified);
                     argExprs.Add($"args[{i}] is null ? default! : (args[{i}] is {nonNullParamType} p{i} ? p{i} : ({p.TypeFullyQualified})global::System.Convert.ChangeType(args[{i}]!, global::System.Nullable.GetUnderlyingType(typeof({nonNullParamType})) ?? typeof({nonNullParamType}), global::System.Globalization.CultureInfo.InvariantCulture))");
                 }
 
@@ -587,7 +954,7 @@ namespace YueScriptSharp.Generators
 
             sb.Append(innerIndent)
               .Append("throw new global::System.ArgumentException(")
-              .Append(Quote($"No matching overload for '{type.ScriptName}.{scriptName}' with the provided argument count."))
+              .Append(GeneratorHelpers.Quote($"No matching overload for '{type.ScriptName}.{scriptName}' with the provided argument count."))
               .AppendLine(");");
             sb.Append(indent).AppendLine("}));");
         }
@@ -602,7 +969,7 @@ namespace YueScriptSharp.Generators
             sb.AppendLine("namespace YueScriptSharp.Generated");
             sb.AppendLine("{");
             sb.AppendLine("    /// <summary>");
-            sb.AppendLine("    /// Contains compile-time generated LuaLS <c>---@meta</c> annotations for all <c>[YueExport]</c> types.");
+            sb.AppendLine("    /// Contains compile-time generated LuaLS <c>---@meta</c> annotations for all <c>[YueExport]</c> and <c>[YueGlobal]</c> types.");
             sb.AppendLine("    /// </summary>");
             sb.AppendLine("    internal static class YueLuaLsDefinitions");
             sb.AppendLine("    {");
@@ -622,296 +989,9 @@ namespace YueScriptSharp.Generators
             return sb.ToString();
         }
 
-        private static string BuildDelegateType(
-            EquatableArray<ParameterModel> parameters,
-            bool returnsVoid,
-            string returnTypeFq)
-        {
-            if (returnsVoid)
-            {
-                if (parameters.IsEmpty)
-                {
-                    return "global::System.Action";
-                }
-
-                return "global::System.Action<" + string.Join(", ", parameters.Select(p => p.TypeFullyQualified)) + ">";
-            }
-
-            var typeArgs = new List<string>(parameters.Length + 1);
-            foreach (ParameterModel p in parameters)
-            {
-                typeArgs.Add(p.TypeFullyQualified);
-            }
-
-            typeArgs.Add(returnTypeFq);
-            return "global::System.Func<" + string.Join(", ", typeArgs) + ">";
-        }
-
-        private static EquatableArray<ParameterModel> ExtractParameters(ImmutableArray<IParameterSymbol> parameters)
-        {
-            if (parameters.IsDefaultOrEmpty)
-            {
-                return EquatableArray<ParameterModel>.Empty;
-            }
-
-            var builder = ImmutableArray.CreateBuilder<ParameterModel>(parameters.Length);
-            foreach (IParameterSymbol p in parameters)
-            {
-                bool isNullable = p.NullableAnnotation == NullableAnnotation.Annotated ||
-                                  p.Type.OriginalDefinition.SpecialType == SpecialType.System_Nullable_T;
-
-                builder.Add(new ParameterModel(
-                    Name: p.Name,
-                    TypeFullyQualified: p.Type.ToDisplayString(SymbolDisplayFormat.FullyQualifiedFormat),
-                    LuaType: MapToLuaType(p.Type),
-                    IsNullable: isNullable,
-                    HasDefaultValue: p.HasExplicitDefaultValue,
-                    DefaultValueText: p.HasExplicitDefaultValue ? FormatDefaultValue(p.ExplicitDefaultValue) : null,
-                    IsParams: p.IsParams));
-            }
-
-            return new EquatableArray<ParameterModel>(builder.ToImmutable());
-        }
-
-        private static string FormatDefaultValue(object? value)
-        {
-            return value switch
-            {
-                null => "nil",
-                bool b => b ? "true" : "false",
-                string s => Quote(s),
-                char c => Quote(c.ToString()),
-                IFormattable f => f.ToString(null, CultureInfo.InvariantCulture),
-                _ => value.ToString() ?? "nil"
-            };
-        }
-
-        private static string MapToLuaType(ITypeSymbol type)
-        {
-            bool isNullableAnnotated = type.NullableAnnotation == NullableAnnotation.Annotated;
-
-            if (type is INamedTypeSymbol named &&
-                named.OriginalDefinition.SpecialType == SpecialType.System_Nullable_T &&
-                named.TypeArguments.Length == 1)
-            {
-                return MapToLuaTypeCore(named.TypeArguments[0]) + "?";
-            }
-
-            string core = MapToLuaTypeCore(type);
-            if (isNullableAnnotated && !core.EndsWith("?", StringComparison.Ordinal) && core != "any")
-            {
-                return core + "?";
-            }
-
-            return core;
-        }
-
-        private static string MapToLuaTypeCore(ITypeSymbol type)
-        {
-            switch (type.SpecialType)
-            {
-                case SpecialType.System_Void:
-                    return "nil";
-                case SpecialType.System_Boolean:
-                    return "boolean";
-                case SpecialType.System_SByte:
-                case SpecialType.System_Byte:
-                case SpecialType.System_Int16:
-                case SpecialType.System_UInt16:
-                case SpecialType.System_Int32:
-                case SpecialType.System_UInt32:
-                case SpecialType.System_Int64:
-                case SpecialType.System_UInt64:
-                    return "integer";
-                case SpecialType.System_Single:
-                case SpecialType.System_Double:
-                case SpecialType.System_Decimal:
-                    return "number";
-                case SpecialType.System_String:
-                case SpecialType.System_Char:
-                    return "string";
-                case SpecialType.System_Object:
-                    return "any";
-            }
-
-            if (type is IArrayTypeSymbol arrayType)
-            {
-                return MapToLuaTypeCore(arrayType.ElementType) + "[]";
-            }
-
-            if (type is INamedTypeSymbol named)
-            {
-                string fullName = named.OriginalDefinition.ToDisplayString();
-                if (fullName == "YueScriptSharp.Runtime.YueObject")
-                {
-                    return "table";
-                }
-
-                if (named.TypeKind == TypeKind.Enum)
-                {
-                    return "integer";
-                }
-
-                if (named.IsGenericType)
-                {
-                    string metaName = named.ConstructedFrom.ToDisplayString();
-                    if ((metaName.StartsWith("System.Collections.Generic.Dictionary<", StringComparison.Ordinal) ||
-                         metaName.StartsWith("System.Collections.Generic.IDictionary<", StringComparison.Ordinal) ||
-                         metaName.StartsWith("System.Collections.Generic.IReadOnlyDictionary<", StringComparison.Ordinal)) &&
-                        named.TypeArguments.Length == 2)
-                    {
-                        return $"table<{MapToLuaTypeCore(named.TypeArguments[0])}, {MapToLuaTypeCore(named.TypeArguments[1])}>";
-                    }
-
-                    if ((metaName.StartsWith("System.Collections.Generic.List<", StringComparison.Ordinal) ||
-                         metaName.StartsWith("System.Collections.Generic.IList<", StringComparison.Ordinal) ||
-                         metaName.StartsWith("System.Collections.Generic.IEnumerable<", StringComparison.Ordinal) ||
-                         metaName.StartsWith("System.Collections.Generic.IReadOnlyList<", StringComparison.Ordinal) ||
-                         metaName.StartsWith("System.Collections.Generic.IReadOnlyCollection<", StringComparison.Ordinal)) &&
-                        named.TypeArguments.Length == 1)
-                    {
-                        return MapToLuaTypeCore(named.TypeArguments[0]) + "[]";
-                    }
-
-                    if (metaName.StartsWith("System.Action<", StringComparison.Ordinal) ||
-                        metaName.StartsWith("System.Func<", StringComparison.Ordinal))
-                    {
-                        return "function";
-                    }
-                }
-
-                if (fullName == "System.Action")
-                {
-                    return "function";
-                }
-
-                return named.Name;
-            }
-
-            return "any";
-        }
-
         private static bool IsInterfaceBoilerplate(IMethodSymbol method)
         {
             return method.Name == "BindTo" || method.Name == "BindHooks";
-        }
-
-        private static AttributeData? FindAttribute(ISymbol symbol, string fullMetadataName)
-        {
-            foreach (AttributeData attr in symbol.GetAttributes())
-            {
-                if (string.Equals(attr.AttributeClass?.ToDisplayString(), fullMetadataName, StringComparison.Ordinal))
-                {
-                    return attr;
-                }
-            }
-
-            return null;
-        }
-
-        private static string? GetConstructorStringArg(AttributeData attr, int index)
-        {
-            if (attr.ConstructorArguments.Length > index &&
-                attr.ConstructorArguments[index].Value is string str)
-            {
-                return str;
-            }
-
-            return null;
-        }
-
-        private static string? GetNamedStringArg(AttributeData attr, string name)
-        {
-            foreach (KeyValuePair<string, TypedConstant> kv in attr.NamedArguments)
-            {
-                if (string.Equals(kv.Key, name, StringComparison.Ordinal) && kv.Value.Value is string str)
-                {
-                    return str;
-                }
-            }
-
-            return null;
-        }
-
-        private static int GetNamedIntArg(AttributeData attr, string name)
-        {
-            foreach (KeyValuePair<string, TypedConstant> kv in attr.NamedArguments)
-            {
-                if (string.Equals(kv.Key, name, StringComparison.Ordinal) && kv.Value.Value is int i)
-                {
-                    return i;
-                }
-            }
-
-            return 0;
-        }
-
-        private static bool GetNamedBoolArg(AttributeData attr, string name, out bool found)
-        {
-            found = TryGetNamedBoolArg(attr, name, out bool value);
-            return value;
-        }
-
-        private static bool TryGetNamedBoolArg(AttributeData attr, string name, out bool value)
-        {
-            foreach (KeyValuePair<string, TypedConstant> kv in attr.NamedArguments)
-            {
-                if (string.Equals(kv.Key, name, StringComparison.Ordinal) && kv.Value.Value is bool b)
-                {
-                    value = b;
-                    return true;
-                }
-            }
-
-            value = false;
-            return false;
-        }
-
-        private static string Quote(string value)
-        {
-            return SymbolDisplay.FormatLiteral(value, quote: true);
-        }
-
-        private static string StripNullableReferenceSuffix(string fqType)
-        {
-            // Keep value-type Nullable<T> intact (Roslyn formats Nullable<int> as "int?" or "global::System.Nullable<int>").
-            // For reference types with nullable annotation (e.g. "string?"), strip trailing '?' so typeof(...) and `is` compile cleanly.
-            if (!fqType.EndsWith("?", StringComparison.Ordinal))
-            {
-                return fqType;
-            }
-
-            string core = fqType.Substring(0, fqType.Length - 1);
-            switch (core)
-            {
-                case "bool":
-                case "byte":
-                case "sbyte":
-                case "short":
-                case "ushort":
-                case "int":
-                case "uint":
-                case "long":
-                case "ulong":
-                case "float":
-                case "double":
-                case "decimal":
-                case "char":
-                    return fqType;
-                default:
-                    return core;
-            }
-        }
-
-        private static string SanitizeHintName(string fqName)
-        {
-            return fqName
-                .Replace("global::", string.Empty)
-                .Replace('.', '_')
-                .Replace('<', '_')
-                .Replace('>', '_')
-                .Replace(',', '_')
-                .Replace(' ', '_');
         }
     }
 }

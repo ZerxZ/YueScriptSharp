@@ -108,6 +108,17 @@ namespace YueScriptSharp.Generators.Models
         }
     }
 
+    public sealed record DocInfo(
+        string? Summary,
+        string? Remarks,
+        string? Example);
+
+    public sealed record RangeConstraintInfo(
+        double Min,
+        double Max,
+        bool IsNumericTarget,
+        DiagnosticLocationInfo Location);
+
     public enum ExportedMemberKind
     {
         Property,
@@ -122,7 +133,26 @@ namespace YueScriptSharp.Generators.Models
         bool IsNullable,
         bool HasDefaultValue,
         string? DefaultValueText,
-        bool IsParams);
+        bool IsParams,
+        EquatableArray<string> AllowedValues = default,
+        RangeConstraintInfo? Range = null,
+        DocInfo? Doc = null);
+
+    public sealed record ConstructorModel(
+        string ScriptName,
+        EquatableArray<ParameterModel> Parameters,
+        DocInfo? Doc,
+        DiagnosticLocationInfo Location);
+
+    public sealed record MetamethodModel(
+        string MethodName,
+        string KindName,
+        string LuaMetamethodName,
+        bool ReturnsVoid,
+        string ReturnTypeFullyQualified,
+        EquatableArray<ParameterModel> Parameters,
+        bool IsStatic,
+        DiagnosticLocationInfo Location);
 
     public sealed record ExportedMemberModel(
         string CSharpName,
@@ -139,7 +169,12 @@ namespace YueScriptSharp.Generators.Models
         bool HasMemberSnakeCase,
         bool MemberSnakeCase,
         DiagnosticLocationInfo Location,
-        string ResolvedScriptName = "");
+        string ResolvedScriptName = "",
+        DocInfo? Doc = null,
+        string? DeprecatedMessage = null,
+        bool IsDeprecated = false,
+        EquatableArray<string> AllowedValues = default,
+        RangeConstraintInfo? Range = null);
 
     public sealed record ExportedHookModel(
         string MethodName,
@@ -159,9 +194,87 @@ namespace YueScriptSharp.Generators.Models
         string? Category,
         bool IsReadOnly,
         bool IsPartial,
+        bool IsStatic,
+        bool IsGeneric,
+        bool IsRefLike,
+        bool IsGlobalModule,
+        bool HasExplicitGlobalScriptName,
         bool HasTypeSnakeCase,
         bool TypeSnakeCase,
         DiagnosticLocationInfo Location,
         EquatableArray<ExportedMemberModel> Members,
-        EquatableArray<ExportedHookModel> Hooks);
+        EquatableArray<ExportedHookModel> Hooks,
+        EquatableArray<ConstructorModel> Constructors = default,
+        EquatableArray<MetamethodModel> Metamethods = default,
+        DocInfo? Doc = null,
+        bool IsDeprecated = false,
+        string? DeprecatedMessage = null);
+
+    public sealed record EnumMemberModel(
+        string CSharpName,
+        long NumericValue,
+        string? ExplicitScriptName,
+        bool HasMemberSnakeCase,
+        bool MemberSnakeCase,
+        DocInfo? Doc,
+        bool IsDeprecated,
+        string? DeprecatedMessage,
+        DiagnosticLocationInfo Location,
+        string ResolvedScriptName = "");
+
+    public sealed record ExportedEnumModel(
+        string Namespace,
+        string EnumName,
+        string FullyQualifiedEnumName,
+        string ScriptName,
+        string? Category,
+        bool ExportAsStrings,
+        bool HasEnumSnakeCase,
+        bool EnumSnakeCase,
+        DocInfo? Doc,
+        bool IsDeprecated,
+        string? DeprecatedMessage,
+        DiagnosticLocationInfo Location,
+        EquatableArray<EnumMemberModel> Members);
+
+    public sealed record TableFieldModel(
+        string CSharpName,
+        bool IsProperty,
+        string TypeFullyQualified,
+        string NonNullableTypeFullyQualified,
+        string LuaType,
+        bool IsNullable,
+        bool IsValueType,
+        bool IsEnum,
+        bool IsNestedTableModel,
+        bool IsRequired,
+        bool HasDefaultValue,
+        string? DefaultValueCSharpLiteral,
+        string? DefaultValueLuaLiteral,
+        string? ExplicitScriptName,
+        bool HasMemberSnakeCase,
+        bool MemberSnakeCase,
+        EquatableArray<string> AllowedValues,
+        RangeConstraintInfo? Range,
+        DocInfo? Doc,
+        DiagnosticLocationInfo Location,
+        string ResolvedScriptName = "");
+
+    public sealed record TableModelDescriptor(
+        string Namespace,
+        string TypeName,
+        string TypeDeclarationKeyword,
+        string FullyQualifiedTypeName,
+        string ScriptName,
+        string? Category,
+        bool IsPartial,
+        bool IsStatic,
+        bool IsGeneric,
+        bool IsRefLike,
+        bool IsValueType,
+        bool HasTypeSnakeCase,
+        bool TypeSnakeCase,
+        DocInfo? Doc,
+        DiagnosticLocationInfo Location,
+        EquatableArray<TableFieldModel> Fields);
 }

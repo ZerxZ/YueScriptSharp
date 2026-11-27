@@ -88,6 +88,38 @@ public sealed class YueCompiler
     }
 
     /// <summary>
+    /// Compiles UTF-8 YueScript bytes (such as C# <c>"""..."""u8</c> literals) into a reusable <see cref="YueCompiledScript"/>.
+    /// </summary>
+    public YueCompiledScript CompileToScript(
+        ReadOnlySpan<byte> yueSourceUtf8,
+        string? chunkName = null,
+        YueCompileOptions? options = null)
+    {
+        string source = System.Text.Encoding.UTF8.GetString(yueSourceUtf8);
+        return CompileToScript(source, chunkName, options);
+    }
+
+    /// <summary>
+    /// Compiles YueScript source text into a reusable <see cref="YueCompiledScript"/> with pre-attached source map.
+    /// </summary>
+    public YueCompiledScript CompileToScript(
+        string yueSource,
+        string? chunkName = null,
+        YueCompileOptions? options = null)
+    {
+        if (!TryCompile(yueSource, out YueCompileResult result, options))
+        {
+            throw new YueCompileException(
+                result.ErrorMessage ?? "Unknown YueScript compilation error.",
+                result.ErrorLine,
+                result.ErrorColumn,
+                chunkName);
+        }
+
+        return YueCompiledScript.FromLua(result.LuaCode ?? string.Empty, chunkName ?? "chunk.yue", result.SourceMap);
+    }
+
+    /// <summary>
     /// Attempts to compile YueScript source code into Lua, utilizing the content-hash cache when enabled.
     /// </summary>
     public bool TryCompile(string yueSource, out YueCompileResult result, YueCompileOptions? options = null)

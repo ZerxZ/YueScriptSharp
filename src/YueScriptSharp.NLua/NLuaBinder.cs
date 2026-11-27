@@ -21,10 +21,12 @@ public sealed class NLuaBinder : IYueBinder
         public bool IsReadOnly { get; init; }
         public Dictionary<string, BoundAccessor> Accessors { get; } = new(StringComparer.Ordinal);
         public Dictionary<string, Delegate> Methods { get; } = new(StringComparer.Ordinal);
+        public Dictionary<string, Delegate> Metamethods { get; } = new(StringComparer.Ordinal);
     }
 
     private readonly Lua _lua;
     private readonly Dictionary<string, BoundTypeRecord> _types = new(StringComparer.Ordinal);
+    private readonly Dictionary<string, Delegate> _globalFunctions = new(StringComparer.Ordinal);
     private bool _bridgeInitialized;
 
     public NLuaBinder(Lua lua)
@@ -74,6 +76,34 @@ public sealed class NLuaBinder : IYueBinder
         record.Methods[memberScriptName] = handler;
     }
 
+    public void BindMetamethod(string typeScriptName, string metamethodName, Delegate handler)
+    {
+        ArgumentException.ThrowIfNullOrWhiteSpace(metamethodName);
+        ArgumentNullException.ThrowIfNull(handler);
+
+        BoundTypeRecord record = GetOrThrowType(typeScriptName);
+        record.Metamethods[metamethodName] = handler;
+    }
+
+    public void BindGlobalFunction(string scriptName, Delegate handler)
+    {
+        ArgumentException.ThrowIfNullOrWhiteSpace(scriptName);
+        ArgumentNullException.ThrowIfNull(handler);
+        EnsureBridge();
+
+        _globalFunctions[scriptName] = handler;
+        using var registerGlobalFn = (LuaFunction)_lua["__yue_register_global_fn"];
+        registerGlobalFn.Call(scriptName);
+    }
+
+    public void BindGlobalValue(string scriptName, Func<object?> getter, Action<object?>? setter, bool isReadOnly)
+    {
+        ArgumentException.ThrowIfNullOrWhiteSpace(scriptName);
+        ArgumentNullException.ThrowIfNull(getter);
+
+        _lua[scriptName] = NLuaObjectBackend.UnwrapForLua(getter());
+    }
+
     public void EndType(string scriptName)
     {
         BoundTypeRecord record = GetOrThrowType(scriptName);
@@ -81,6 +111,15 @@ public sealed class NLuaBinder : IYueBinder
 
         using var factory = (LuaFunction)_lua["__yue_create_host_proxy"];
         factory.Call(record.ScriptName);
+
+        if (record.Metamethods.Count > 0)
+        {
+            using var attachMeta = (LuaFunction)_lua["__yue_attach_metamethod"];
+            foreach (string metaName in record.Metamethods.Keys)
+            {
+                attachMeta.Call(record.ScriptName, metaName);
+            }
+        }
     }
 
     private void BindAccessor(
@@ -137,6 +176,16 @@ public sealed class NLuaBinder : IYueBinder
             this,
             typeof(NLuaBinder).GetMethod(nameof(BridgeInvoke), BindingFlags.Instance | BindingFlags.NonPublic)!);
 
+        _lua.RegisterFunction(
+            "__yue_bridge_invoke_meta",
+            this,
+            typeof(NLuaBinder).GetMethod(nameof(BridgeInvokeMetamethod), BindingFlags.Instance | BindingFlags.NonPublic)!);
+
+        _lua.RegisterFunction(
+            "__yue_bridge_invoke_global",
+            this,
+            typeof(NLuaBinder).GetMethod(nameof(BridgeInvokeGlobal), BindingFlags.Instance | BindingFlags.NonPublic)!);
+
         _lua.DoString("""
             function __yue_create_host_proxy(typeName)
                 local methodCache = {}
@@ -173,6 +222,30 @@ public sealed class NLuaBinder : IYueBinder
                 setmetatable(proxy, mt)
                 _G[typeName] = proxy
                 return proxy
+            end
+
+            function __yue_attach_metamethod(typeName, metaName)
+                local proxy = _G[typeName]
+                local mt = getmetatable(proxy)
+                if not mt then return end
+                mt[metaName] = function(...)
+                    local argc = select('#', ...)
+                    local first = select(1, ...)
+                    local packed
+                    if argc >= 1 and first == proxy then
+                        packed = { n = argc - 1, select(2, ...) }
+                    else
+                        packed = { n = argc, ... }
+                    end
+                    return __yue_bridge_invoke_meta(typeName, metaName, packed)
+                end
+            end
+
+            function __yue_register_global_fn(fnName)
+                _G[fnName] = function(...)
+                    local packed = { n = select('#', ...), ... }
+                    return __yue_bridge_invoke_global(fnName, packed)
+                end
             end
             """);
     }
@@ -235,23 +308,79 @@ public sealed class NLuaBinder : IYueBinder
                 rawArgs[i] = NLuaObjectBackend.WrapFromLua(packedArgs[i + 1], _lua);
             }
 
-            // Fast path for source-generated overload dispatchers.
-            if (handler is Func<object?[], object?> dispatcher)
-            {
-                return NLuaObjectBackend.UnwrapForLua(dispatcher(rawArgs));
-            }
-
-            // Convert Lua numbers (Int64/Double) to exact CLR parameter types and apply defaults.
-            ParameterInfo[] parameters = handler.Method.GetParameters();
-            object?[] converted = ConvertMethodArguments(parameters, rawArgs);
-
-            object? result = handler.DynamicInvoke(converted);
+            object? result = InvokeDelegate(handler, rawArgs);
             return NLuaObjectBackend.UnwrapForLua(result);
         }
         finally
         {
             packedArgs.Dispose();
         }
+    }
+
+    private object? BridgeInvokeMetamethod(string typeName, string metaName, LuaTable packedArgs)
+    {
+        try
+        {
+            if (!_types.TryGetValue(typeName, out BoundTypeRecord? record) ||
+                !record.Metamethods.TryGetValue(metaName, out Delegate? handler))
+            {
+                throw new MissingMethodException($"Metamethod '{typeName}.{metaName}' is not registered.");
+            }
+
+            object?[] rawArgs = UnpackArgs(packedArgs);
+            return NLuaObjectBackend.UnwrapForLua(InvokeDelegate(handler, rawArgs));
+        }
+        finally
+        {
+            packedArgs.Dispose();
+        }
+    }
+
+    private object? BridgeInvokeGlobal(string fnName, LuaTable packedArgs)
+    {
+        try
+        {
+            if (!_globalFunctions.TryGetValue(fnName, out Delegate? handler))
+            {
+                throw new MissingMethodException($"Global function '{fnName}' is not registered.");
+            }
+
+            object?[] rawArgs = UnpackArgs(packedArgs);
+            return NLuaObjectBackend.UnwrapForLua(InvokeDelegate(handler, rawArgs));
+        }
+        finally
+        {
+            packedArgs.Dispose();
+        }
+    }
+
+    private object?[] UnpackArgs(LuaTable packedArgs)
+    {
+        int argc = packedArgs["n"] is IConvertible c
+            ? c.ToInt32(CultureInfo.InvariantCulture)
+            : 0;
+
+        object?[] rawArgs = new object?[argc];
+        for (int i = 0; i < argc; i++)
+        {
+            rawArgs[i] = NLuaObjectBackend.WrapFromLua(packedArgs[i + 1], _lua);
+        }
+
+        return rawArgs;
+    }
+
+    private static object? InvokeDelegate(Delegate handler, object?[] rawArgs)
+    {
+        // Use exact runtime type check (not `is`) because Func<in T, out R> contravariance
+        // makes Func<object?, string> match `is Func<object?[], object?>`.
+        if (handler.GetType() == typeof(Func<object?[], object?>))
+        {
+            return ((Func<object?[], object?>)handler)(rawArgs);
+        }
+
+        ParameterInfo[] parameters = handler.Method.GetParameters();
+        object?[] converted = ConvertMethodArguments(parameters, rawArgs);
+        return handler.DynamicInvoke(converted);
     }
 
     private static object?[] ConvertMethodArguments(ParameterInfo[] parameters, object?[] rawArgs)

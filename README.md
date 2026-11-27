@@ -51,11 +51,13 @@ print "Healed #{Player.max_hp}, bonus count = #{#bonus}"
 - **Compiler & Lua Runtime Completely Decoupled** — `native/yuescript_capi` embeds *only* the official `IppClub/YueScript` C++20 compiler core (`YUE_COMPILER_ONLY`, `YUE_NO_MACRO`) with **zero Lua VM symbols**, eliminating Lua symbol conflicts with `NLua`, `Laylua`, `NuLua`, or `Lua-CSharp`.
 - **Minimum .NET 8.0 LTS + Modern .NET 10 / C# 14** — Runtime libraries multi-target `net8.0;net9.0;net10.0` (`LangVersion 14`) with `#if NET9_0_OR_GREATER` conditional optimizations (such as `System.Threading.Lock`).
 - **NativeAOT & Trim Friendly** — `YueScriptSharp.Native` and `YueScriptSharp` compile with `IsAotCompatible=true`, `IsTrimmable=true`, and `[LibraryImport]` P/Invoke (0 warnings).
-- **Roslyn Incremental Source Generator (`YueScriptSharp.Generators`)**:
-  - Declarative `[YueExport]`, `[YueMember]`, `[YueIgnore]`, `[YueHook(AllowMultiple = true, Priority, Filter)]`.
+- **Three Roslyn Incremental Source Generators (`YueScriptSharp.Generators`)**:
+  - **`YueExportGenerator`**: `[YueExport]`, `[YueGlobal]` (top-level `_G` functions or global modules), `[YueMember]`, `[YueIgnore]`, `[YueHook(AllowMultiple = true, Priority, Filter)]`, `[YueConstructor]`, `[YueMetamethod]` (`__tostring`, `__len`, `__add`, `__call`, etc.), `[YueRange]`, `[YueValues]`, `[YueDoc]`, `[YueDeprecated]`.
+  - **`YueEnumGenerator`**: `[YueEnum(ExportAsStrings?)]` emitting read-only Lua enum table exporters (`<Enum>YueExport.Instance`) and LuaLS `---@enum` annotations.
+  - **`YueTableModelGenerator`**: `[YueFromTable]` emitting zero-reflection `IYueTableModel<T>` (`FromTable` / `TryFromTable` / `WriteToTable` + `engine.EvaluateTable<T>(...)`) with `[YueRequired]`, `[YueDefault]`, `[YueRange]`, `[YueValues]`, enums, and nested DTOs.
   - Acronym-aware `NamingConverter.ToSnakeCase` (`MaxHP -> max_hp`, `GetHTTPResponse -> get_http_response`).
   - MSBuild property `YueSnakeCaseByDefault` (default `true`) with precedence: `Explicit Name > Member SnakeCase > Class SnakeCase > MSBuild Global`.
-  - Compile-time diagnostics `YUE001` (missing `partial`) and `YUE002` (duplicate resolved `ScriptName` with automatic exclusion).
+  - Compile-time diagnostics `YUE001`–`YUE006` (missing `partial`, duplicate `ScriptName`, unsupported generic/`ref struct`, non-partial `[YueFromTable]`, invalid `[YueRange]`, duplicate/invalid `[YueMetamethod]`).
 - **LuaLS Type Annotation Emitter & `.luarc.json`** — Automatically generates `---@meta`, `---@class`, `---@field`, `---@param`, `---@return`, and `---@overload` (nullable `?`, defaults, and Lua keyword escaping such as `end -> p_end`).
 - **Source-Mapped Errors & Content-Hash Cache** — `YueCompiler` caches compiled Lua by SHA-256 `(source + options)`; `YueSourceMapper` rewrites Lua runtime stack traces back to `.yue` line numbers (`YueRuntimeException`).
 - **Sandboxed Execution & `.yue` `require` Loader** — `YueLuaEngine.CreateSandboxed()` strips `os`, `io`, `debug`, `dofile`, `loadfile`, `package.loadlib`, and C searchers while supporting `.yue` module imports.
@@ -95,6 +97,9 @@ Console.WriteLine(result); // 110
 ```bash
 # Compile a .yue file or directory to .lua
 dotnet run --project src/YueScriptSharp.Cli -- compile scripts/main.yue -o out/main.lua
+
+# Ahead-of-time embed compiled YueScript as a C# ReadOnlySpan<byte> class (zero native DLL at runtime!)
+dotnet run --project src/YueScriptSharp.Cli -- compile scripts/main.yue -o MainScript.g.cs --format csharp --csharp-namespace MyApp.Scripts
 
 # Compile inline YueScript to stdout
 dotnet run --project src/YueScriptSharp.Cli -- compile -e "add = (a, b) -> a + b"
@@ -216,12 +221,16 @@ engine.DoYueString("Player\\heal 20", chunkName: "buff.yue");
 engine.EventBus.Publish("combat.hit", 15, filterTag: "player.hero");
 ```
 
-## Diagnostics (`YUE001` / `YUE002`)
+## Diagnostics (`YUE001` – `YUE006`)
 
 | ID | Severity | Description |
 | :--- | :--- | :--- |
 | `YUE001` | Error | A type decorated with `[YueExport]` is missing the `partial` modifier. |
-| `YUE002` | Error | Two or more distinct members on a `[YueExport]` type resolve to the same final `ScriptName` (lists all colliding C# member names and excludes them from generation). |
+| `YUE002` | Error | Two or more distinct members resolve to the same final `ScriptName` (lists all colliding C# member names and excludes them from generation). |
+| `YUE003` | Error | `[YueExport]` / `[YueGlobal]` / `[YueFromTable]` applied to an open generic type or `ref struct`. |
+| `YUE004` | Error | `[YueFromTable]` type is not a non-static `partial` class, record, or struct. |
+| `YUE005` | Error | `[YueRange(min, max)]` has `min > max` or targets a non-numeric member. |
+| `YUE006` | Error | Duplicate or invalid `[YueMetamethod]` declaration on the same exported type. |
 
 ## LuaLS & `.luarc.json` Integration
 
